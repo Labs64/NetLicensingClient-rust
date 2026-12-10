@@ -111,7 +111,7 @@ fn creates_a_product_from_a_model() {
         when.method(POST)
             .path("/product")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body_contains("name=Demo+Product");
+            .body_includes("name=Demo+Product");
         then.status(200).json_body(json!({
             "infos": {},
             "items": {"item": [{"type": "Product", "property": [
@@ -140,8 +140,8 @@ fn validates_a_licensee() {
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/licensee/C-1/validate")
-            .body_contains("productNumber=P-1")
-            .body_contains("dryRun=true");
+            .body_includes("productNumber=P-1")
+            .body_includes("dryRun=true");
         then.status(200).json_body(json!({
             "infos": {},
             "items": {"item": [
@@ -192,8 +192,8 @@ fn creates_a_shop_token() {
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/token")
-            .body_contains("tokenType=SHOP")
-            .body_contains("licenseeNumber=C-1");
+            .body_includes("tokenType=SHOP")
+            .body_includes("licenseeNumber=C-1");
         then.status(200).json_body(json!({
             "infos": {},
             "items": {"item": [{"type": "Token", "property": [
@@ -245,7 +245,7 @@ fn retries_idempotent_requests() {
 
     let error = client.products.list(None).unwrap_err();
 
-    assert_eq!(mock.hits(), 2);
+    assert_eq!(mock.calls(), 2);
     assert_eq!(error.status_code(), Some(503));
 }
 
@@ -270,7 +270,7 @@ fn long_retry_after_is_not_waited_out() {
 
     let error = client.products.list(None).unwrap_err();
 
-    assert_eq!(mock.hits(), 1);
+    assert_eq!(mock.calls(), 1);
     assert!(matches!(error, Error::RateLimited(_)));
     assert_eq!(error.retry_after(), Some(300.0));
 }
@@ -316,7 +316,7 @@ fn transfers_licenses() {
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/licensee/C-2/transfer")
-            .body_contains("sourceLicenseeNumber=C-1");
+            .body_includes("sourceLicenseeNumber=C-1");
         then.status(204);
     });
 
