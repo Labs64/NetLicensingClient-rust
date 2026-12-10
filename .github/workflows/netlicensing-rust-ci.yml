@@ -16,8 +16,8 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  build:
-    name: Build and test
+  # "test" is the status check that branch protection requires on master
+  test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -52,7 +52,7 @@ jobs:
 
   demo:
     name: Demo against the live demo account
-    needs: build
+    needs: test
     runs-on: ubuntu-24.04
     # the demo account is shared: one demo run at a time
     concurrency: netlicensing-rust-demo
