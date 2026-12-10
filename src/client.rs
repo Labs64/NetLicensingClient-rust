@@ -19,10 +19,15 @@ const RETRYABLE_STATUS: [u16; 6] = [408, 429, 500, 502, 503, 504];
 
 pub(crate) struct Inner {
     pub(crate) config: Config,
+    #[cfg(feature = "signature")]
+    pub(crate) public_key: Option<crate::signature::PublicKey>,
     http: reqwest::blocking::Client,
 }
 
 /// Synchronous NetLicensing client.
+///
+/// One client holds one connection pool; clone it (cheap) to share it between threads. Each
+/// field is the service of one endpoint.
 ///
 /// ```no_run
 /// use netlicensing::NetLicensingClient;
@@ -37,23 +42,44 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct NetLicensingClient {
     inner: Arc<Inner>,
+    /// Products (`product`).
     pub products: Resource<Product>,
+    /// Product modules (`productmodule`).
     pub product_modules: Resource<ProductModule>,
+    /// License templates (`licensetemplate`).
     pub license_templates: Resource<LicenseTemplate>,
+    /// Licensees, validation and transfer (`licensee`).
     pub licensees: Resource<Licensee>,
+    /// Licenses (`license`).
     pub licenses: Resource<License>,
+    /// API keys, shop and action tokens (`token`).
     pub tokens: Resource<Token>,
+    /// Transactions (`transaction`).
     pub transactions: Resource<Transaction>,
+    /// Payment methods (`paymentmethod`).
     pub payment_methods: Resource<PaymentMethod>,
+    /// Bundles (`bundle`).
     pub bundles: Resource<Bundle>,
+    /// Webhook notifications (`notification`).
     pub notifications: Resource<Notification>,
+    /// Reference data (`utility`).
     pub utility: Utility,
+    /// Licensing model operations (`licensingmodel`).
     pub licensing_models: LicensingModels,
+    /// Reports (`reporting`).
     pub reporting: Reporting,
 }
 
+impl std::fmt::Debug for NetLicensingClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetLicensingClient")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NetLicensingClient {
-    /// Client with `api_key` and all other settings at their defaults.
+    /// Client that authenticates with an API key; all other settings at their defaults.
     pub fn new(api_key: impl Into<String>) -> Result<Self> {
         Self::with_config(Config {
             api_key: Some(api_key.into()),
@@ -66,8 +92,25 @@ impl NetLicensingClient {
         Self::with_config(Config::from_env()?)
     }
 
+    /// Client with a full configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an invalid configuration, before any request is sent.
     pub fn with_config(config: Config) -> Result<Self> {
         let config = config.normalized()?;
+        #[cfg(feature = "signature")]
+        let public_key = config
+            .public_key
+            .as_deref()
+            .map(crate::signature::PublicKey::from_pem)
+            .transpose()?;
+        #[cfg(not(feature = "signature"))]
+        if config.public_key.is_some() {
+            return Err(Error::Validation(
+                "public_key needs the \"signature\" feature of the netlicensing crate".into(),
+            ));
+        }
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(config.timeout)
             .connect_timeout(config.connect_timeout);
@@ -77,23 +120,24 @@ impl NetLicensingClient {
         let http = builder
             .build()
             .map_err(|error| Error::Validation(format!("cannot build HTTP client: {error}")))?;
-        let inner = Arc::new(Inner { config, http });
+        let inner = Arc::new(Inner {
+            config,
+            #[cfg(feature = "signature")]
+            public_key,
+            http,
+        });
 
         Ok(Self {
-            products: Resource::new(Arc::clone(&inner), "product", "Product"),
-            product_modules: Resource::new(Arc::clone(&inner), "productmodule", "ProductModule"),
-            license_templates: Resource::new(
-                Arc::clone(&inner),
-                "licensetemplate",
-                "LicenseTemplate",
-            ),
-            licensees: Resource::new(Arc::clone(&inner), "licensee", "Licensee"),
-            licenses: Resource::new(Arc::clone(&inner), "license", "License"),
-            tokens: Resource::new(Arc::clone(&inner), "token", "Token"),
-            transactions: Resource::new(Arc::clone(&inner), "transaction", "Transaction"),
-            payment_methods: Resource::new(Arc::clone(&inner), "paymentmethod", "PaymentMethod"),
-            bundles: Resource::new(Arc::clone(&inner), "bundle", "Bundle"),
-            notifications: Resource::new(Arc::clone(&inner), "notification", "Notification"),
+            products: Resource::new(Arc::clone(&inner)),
+            product_modules: Resource::new(Arc::clone(&inner)),
+            license_templates: Resource::new(Arc::clone(&inner)),
+            licensees: Resource::new(Arc::clone(&inner)),
+            licenses: Resource::new(Arc::clone(&inner)),
+            tokens: Resource::new(Arc::clone(&inner)),
+            transactions: Resource::new(Arc::clone(&inner)),
+            payment_methods: Resource::new(Arc::clone(&inner)),
+            bundles: Resource::new(Arc::clone(&inner)),
+            notifications: Resource::new(Arc::clone(&inner)),
             utility: Utility::new(Arc::clone(&inner)),
             licensing_models: LicensingModels::new(Arc::clone(&inner)),
             reporting: Reporting::new(Arc::clone(&inner)),
@@ -101,6 +145,7 @@ impl NetLicensingClient {
         })
     }
 
+    /// The configuration in use.
     pub fn config(&self) -> &Config {
         &self.inner.config
     }
@@ -190,7 +235,7 @@ impl Inner {
                     return Err(if error.is_timeout() {
                         Error::Timeout(target)
                     } else {
-                        Error::Network(target)
+                        Error::Network(format!("{target}: {}", error.without_url()))
                     });
                 }
             }
@@ -205,31 +250,47 @@ impl Inner {
     ) -> Result<String> {
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
-        let is_html = response
+        let content_type = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("html"));
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let body = response
             .text()
             .map_err(|error| Error::Network(format!("cannot read response body: {error}")))?;
 
+        let envelope = if content_type.contains("html") || body.trim().is_empty() {
+            None
+        } else if content_type.contains("xml") {
+            parse_xml(&body)
+        } else {
+            Some(envelope::parse(&body))
+        };
         if !status.is_success() {
-            return Err(api_error(status.as_u16(), retry_after, &body, method, path));
-        }
-        if body.trim().is_empty() || is_html {
-            return Ok(body);
-        }
-        let envelope = envelope::parse(&body)?;
-        if envelope.errors().next().is_some() {
+            let infos = envelope.and_then(|envelope| envelope.ok()).map(|e| e.infos);
+            let netlicensing_response = infos.is_some();
             return Err(api_error_from_infos(
                 status.as_u16(),
                 retry_after,
-                envelope.infos,
+                infos.unwrap_or_default(),
                 method,
                 path,
-                true,
+                netlicensing_response,
             ));
+        }
+        if let Some(envelope) = envelope {
+            let envelope = envelope?;
+            if envelope.errors().next().is_some() {
+                return Err(api_error_from_infos(
+                    status.as_u16(),
+                    retry_after,
+                    envelope.infos,
+                    method,
+                    path,
+                    true,
+                ));
+            }
         }
         Ok(body)
     }
@@ -277,13 +338,14 @@ pub(crate) fn redact_path(path: &str) -> String {
     segments.join("/")
 }
 
-fn api_error(status: u16, retry_after: Option<f64>, body: &str, method: &str, path: &str) -> Error {
-    match envelope::parse(body) {
-        Ok(envelope) => {
-            api_error_from_infos(status, retry_after, envelope.infos, method, path, true)
-        }
-        Err(_) => api_error_from_infos(status, retry_after, Vec::new(), method, path, false),
-    }
+#[cfg(feature = "signature")]
+fn parse_xml(body: &str) -> Option<Result<envelope::Envelope>> {
+    Some(envelope::parse_xml(body))
+}
+
+#[cfg(not(feature = "signature"))]
+fn parse_xml(_body: &str) -> Option<Result<envelope::Envelope>> {
+    None
 }
 
 fn api_error_from_infos(
@@ -296,7 +358,10 @@ fn api_error_from_infos(
 ) -> Error {
     let errors: Vec<&Info> = infos.iter().filter(|info| info.is_error()).collect();
     let message = if !netlicensing_response {
-        "non-NetLicensing response (gateway/proxy?)".to_string()
+        format!(
+            "{} (the response has no NetLicensing message)",
+            reason(status)
+        )
     } else {
         let text = errors
             .iter()

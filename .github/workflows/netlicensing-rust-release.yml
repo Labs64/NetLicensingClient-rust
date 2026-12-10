@@ -1,0 +1,61 @@
+name: Rust Client - Release
+
+# Publishes the version in Cargo.toml to crates.io, then creates its tag and GitHub release with notes generated
+# from the pull requests merged since the previous release. Edit the notes afterwards into "New", "Fixed" and
+# "Behaviour change". Start it by hand on master after the version was bumped.
+#
+# crates.io trusted publishing: the crate trusts this workflow (repository Labs64/NetLicensingClient-rust, workflow
+# netlicensing-rust-release.yml, environment crates), so no API token is stored.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/netlicensing-rust-ci.yml
+
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    environment: crates
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release $version exists already: bump the version in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes

@@ -14,7 +14,7 @@ pub(crate) struct Envelope {
     pub(crate) infos: Vec<Info>,
     pub(crate) items: Vec<Item>,
     pub(crate) page: PageMeta,
-    pub(crate) ttl: Option<Value>,
+    pub(crate) ttl: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +76,7 @@ pub(crate) fn parse(body: &str) -> Result<Envelope> {
         infos,
         items,
         page,
-        ttl: object.get("ttl").filter(|value| !value.is_null()).cloned(),
+        ttl: text(object.get("ttl")),
     })
 }
 
@@ -113,16 +113,119 @@ fn flatten(object: &Map<String, Value>, depth: usize) -> Result<Map<String, Valu
         let Some(name) = list.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let child = Value::Object(flatten(list, depth + 1)?);
-        match result.entry(name.to_string()) {
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                Value::Array(items) => items.push(child),
-                value => *value = Value::Array(vec![child]),
-            },
-            Entry::Vacant(entry) => {
-                entry.insert(Value::Array(vec![child]));
-            }
+        push_list(&mut result, name, flatten(list, depth + 1)?);
+    }
+    Ok(result)
+}
+
+/// Repeated `list` elements of one name become an array of objects.
+fn push_list(result: &mut Map<String, Value>, name: &str, child: Map<String, Value>) {
+    let child = Value::Object(child);
+    match result.entry(name.to_string()) {
+        Entry::Occupied(mut entry) => match entry.get_mut() {
+            Value::Array(items) => items.push(child),
+            value => *value = Value::Array(vec![child]),
+        },
+        Entry::Vacant(entry) => {
+            entry.insert(Value::Array(vec![child]));
         }
+    }
+}
+
+/// Read an XML envelope (`<netlicensing>` with `infos`, `items` and the `ttl` attribute) into the
+/// same shape as a JSON one. Used for signed validation responses.
+#[cfg(feature = "signature")]
+pub(crate) fn parse_xml(body: &str) -> Result<Envelope> {
+    use roxmltree::{Document, ParsingOptions};
+
+    let options = ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 100_000,
+        ..ParsingOptions::default()
+    };
+    let document = Document::parse_with_options(body, options)
+        .map_err(|error| Error::InvalidResponse(format!("invalid XML: {error}")))?;
+    let root = document.root_element();
+    if root.tag_name().name() != "netlicensing" {
+        return Err(Error::InvalidResponse(
+            "not a NetLicensing response envelope".into(),
+        ));
+    }
+
+    let mut envelope = Envelope {
+        ttl: root.attribute("ttl").map(str::to_string),
+        ..Envelope::default()
+    };
+    for section in root.children().filter(|node| node.is_element()) {
+        match section.tag_name().name() {
+            "infos" => {
+                for info in xml_children(section, "info") {
+                    envelope.infos.push(Info {
+                        id: info.attribute("id").map(str::to_string),
+                        kind: info.attribute("type").map(str::to_ascii_uppercase),
+                        value: Some(xml_text(info)),
+                    });
+                }
+            }
+            "items" => {
+                let attribute = |name| {
+                    section
+                        .attribute(name)
+                        .map(|value| Value::String(value.into()))
+                };
+                envelope.page = PageMeta {
+                    page_number: integer(attribute("pagenumber").as_ref()),
+                    items_number: integer(attribute("itemsnumber").as_ref()),
+                    total_pages: integer(attribute("totalpages").as_ref()),
+                    total_items: integer(attribute("totalitems").as_ref()),
+                    has_next: boolean(attribute("hasnext").as_ref()).unwrap_or(false),
+                };
+                for item in xml_children(section, "item") {
+                    envelope.items.push(Item {
+                        kind: item.attribute("type").map(str::to_string),
+                        properties: flatten_xml(item, 0)?,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(envelope)
+}
+
+#[cfg(feature = "signature")]
+fn xml_children<'a, 'input: 'a>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &'a str,
+) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> + 'a {
+    node.children()
+        .filter(move |child| child.is_element() && child.tag_name().name() == name)
+}
+
+#[cfg(feature = "signature")]
+fn xml_text(node: roxmltree::Node<'_, '_>) -> String {
+    node.children().filter_map(|child| child.text()).collect()
+}
+
+#[cfg(feature = "signature")]
+fn flatten_xml(node: roxmltree::Node<'_, '_>, depth: usize) -> Result<Map<String, Value>> {
+    if depth > MAX_LIST_DEPTH {
+        return Err(Error::InvalidResponse(format!(
+            "list elements nested deeper than {MAX_LIST_DEPTH} levels"
+        )));
+    }
+    let mut result = Map::new();
+    for property in xml_children(node, "property") {
+        if let Some(name) = property.attribute("name") {
+            let value = Value::String(xml_text(property));
+            result.insert(name.to_string(), cast(Some(&value)));
+        }
+    }
+    for list in xml_children(node, "list") {
+        let Some(name) = list.attribute("name") else {
+            continue;
+        };
+        push_list(&mut result, name, flatten_xml(list, depth + 1)?);
     }
     Ok(result)
 }
@@ -270,7 +373,7 @@ mod tests {
         assert_eq!(envelope.page.page_number, Some(1));
         assert_eq!(envelope.page.total_items, Some(5));
         assert!(envelope.page.has_next);
-        assert_eq!(envelope.ttl, Some(Value::from(3600)));
+        assert_eq!(envelope.ttl.as_deref(), Some("3600"));
 
         let items: Vec<Entity> = envelope.models("Entity").unwrap();
         assert_eq!(items.len(), 1);

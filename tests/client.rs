@@ -1,3 +1,5 @@
+//! Client behaviour against a local mock server: requests, parsing, errors and retries.
+
 use std::time::Duration;
 
 use httpmock::prelude::*;

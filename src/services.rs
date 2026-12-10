@@ -1,4 +1,5 @@
-//! Operations beyond generic CRUD: validation, transfer, shop tokens, bundles, reference data.
+//! Operations beyond list, get, create, update and delete: validation, transfer, shop tokens,
+//! bundles, discounts, reference data, pricing tables and reports.
 
 use std::sync::Arc;
 
@@ -10,11 +11,21 @@ use crate::error::Result;
 use crate::filter::Filter;
 use crate::models::*;
 use crate::resource::{quote_segment, Resource};
+#[cfg(feature = "signature")]
+use crate::signature::{self, PublicKey};
 
 impl Resource<Licensee> {
-    /// Validate the licensee's licenses.
+    /// Validate the licensee's licenses for all product modules of its product.
     ///
-    /// Signed (XML-DSig) validation is not implemented yet; the response is read as JSON.
+    /// With [`crate::Config::public_key`] set, the client asks for the signed XML response, checks
+    /// its signature and reads the result from the signed content only; the result then holds the
+    /// XML in [`ValidationResult::signed_xml`]. NetLicensing signs only when the API key has a
+    /// `privateKey`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Signature`](crate::Error::Signature) when a public key is set and the response is not signed, or the
+    /// signature does not match.
     pub fn validate(
         &self,
         number: &str,
@@ -22,13 +33,25 @@ impl Resource<Licensee> {
     ) -> Result<ValidationResult> {
         let path = format!("{}/validate", self.item_path(number)?);
         let form = parameters.to_form();
+        #[cfg(feature = "signature")]
+        if let Some(key) = &self.client.public_key {
+            let body = self.client.send(
+                "POST",
+                &path,
+                &[],
+                Some(&form),
+                Some("application/xml"),
+                true,
+            )?;
+            return verified_validation(body, key);
+        }
         let body = self
             .client
             .send("POST", &path, &[], Some(&form), None, true)?;
         ValidationResult::from_envelope(&envelope::parse(&body)?)
     }
 
-    /// Move the licenses of a source licensee (marked for transfer) to this licensee.
+    /// Move the licenses of a licensee marked for transfer to this licensee.
     pub fn transfer(&self, number: &str, source_licensee_number: &str) -> Result<()> {
         let path = format!("{}/transfer", self.item_path(number)?);
         let form = vec![(
@@ -41,8 +64,41 @@ impl Resource<Licensee> {
     }
 }
 
+#[cfg(feature = "signature")]
+fn verified_validation(xml: String, key: &PublicKey) -> Result<ValidationResult> {
+    let signed = signature::verify(&xml, key)?;
+    let mut result = ValidationResult::from_envelope(&envelope::parse_xml(&signed)?)?;
+    result.signed_xml = Some(xml);
+    Ok(result)
+}
+
+/// Validate offline: check the signature of a stored validation response and read it.
+///
+/// `xml` is [`ValidationResult::signed_xml`] of an earlier online validation, ideally made with
+/// `for_offline_use`. `public_key` is the PEM public key of the API key that signed it. Check
+/// [`ValidationResult::ttl`] of the result yourself: after it, validate online again.
+///
+/// # Errors
+///
+/// [`Error::Validation`](crate::Error::Validation) for a bad key, [`Error::Signature`](crate::Error::Signature) when the file is not signed, was
+/// changed, or was signed with another key.
+///
+/// ```no_run
+/// # fn main() -> netlicensing::Result<()> {
+/// let xml = std::fs::read_to_string("validation.xml").expect("stored validation");
+/// let public_key = std::fs::read_to_string("public.pem").expect("public key");
+/// let result = netlicensing::validate_offline(&xml, &public_key)?;
+/// println!("valid: {}, until {:?}", result.is_valid(), result.ttl);
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "signature")]
+pub fn validate_offline(xml: &str, public_key: &str) -> Result<ValidationResult> {
+    verified_validation(xml.to_string(), &PublicKey::from_pem(public_key)?)
+}
+
 impl Resource<Token> {
-    /// Create a SHOP token; its [`Token::shop_url`] is the one-time checkout URL.
+    /// Create a `SHOP` token for a licensee; give the customer its [`Token::shop_url`].
     pub fn create_shop_token(&self, licensee_number: &str) -> Result<Token> {
         self.create(&Token {
             token_type: Some("SHOP".to_string()),
@@ -53,7 +109,7 @@ impl Resource<Token> {
 }
 
 impl Resource<Bundle> {
-    /// Create the bundle's licenses for a licensee and return them.
+    /// Create the licenses of a bundle for a licensee and return them.
     pub fn obtain(
         &self,
         number: &str,
@@ -76,7 +132,8 @@ impl Resource<Bundle> {
 }
 
 impl Resource<Transaction> {
-    /// E-mail the order confirmation. A GET with a side effect, so it is never retried.
+    /// E-mail the order confirmation of a transaction to the licensee. It sends a real e-mail
+    /// and is never retried.
     pub fn send_order_confirmation(&self, number: &str) -> Result<()> {
         let path = format!("{}/sendorderconfirmation", self.item_path(number)?);
         self.client.send("GET", &path, &[], None, None, false)?;
@@ -85,7 +142,12 @@ impl Resource<Transaction> {
 }
 
 impl Resource<Product> {
-    /// Resolve a promo code to its discount license template.
+    /// Find the `Discount` license template of a promo code. `cart_total` (a decimal string)
+    /// checks the template's minimum cart total.
+    ///
+    /// # Errors
+    ///
+    /// An API error when the code is unknown, inactive, expired or below the minimum cart total.
     pub fn resolve_discount(
         &self,
         number: &str,
@@ -105,7 +167,7 @@ impl Resource<Product> {
     }
 }
 
-/// Reference data: licensing models, license types, countries and currencies.
+/// Reference data: licensing models, license types, countries and currencies (`client.utility`).
 #[derive(Clone)]
 pub struct Utility {
     client: Arc<Inner>,
@@ -116,18 +178,20 @@ impl Utility {
         Self { client }
     }
 
-    pub fn list_countries(&self, filter: Option<&Filter>) -> Result<Page<Country>> {
-        let query = filter_query(filter);
+    /// All countries with their VAT rates.
+    pub fn list_countries(&self) -> Result<Vec<Country>> {
         let body = self
             .client
-            .send("GET", "utility/countries", &query, None, None, true)?;
-        envelope::parse(&body)?.page("Country")
+            .send("GET", "utility/countries", &[], None, None, true)?;
+        envelope::parse(&body)?.models("Country")
     }
 
+    /// Names of the license types; see [`crate::constants::license_type`].
     pub fn list_license_types(&self) -> Result<Vec<String>> {
         self.reference_values("utility/licenseTypes", "LicenseType", &["name"])
     }
 
+    /// Names of the licensing models; see [`crate::constants::licensing_model`].
     pub fn list_licensing_models(&self) -> Result<Vec<String>> {
         self.reference_values(
             "utility/licensingModels",
@@ -136,6 +200,7 @@ impl Utility {
         )
     }
 
+    /// Currency codes.
     pub fn list_currencies(&self) -> Result<Vec<String>> {
         self.reference_values("utility/currencies", "Currency", &["name"])
     }
@@ -147,7 +212,7 @@ impl Utility {
     }
 }
 
-/// Extra operations offered by specific licensing models.
+/// Operations of specific licensing models (`client.licensing_models`).
 #[derive(Clone)]
 pub struct LicensingModels {
     client: Arc<Inner>,
@@ -158,7 +223,7 @@ impl LicensingModels {
         Self { client }
     }
 
-    /// Render the HTML pricing table of a `PricingTable` product module.
+    /// The HTML pricing table of a `PricingTable` product module.
     pub fn render_pricing_table(&self, product_module_number: &str) -> Result<String> {
         let query = vec![(
             "productModuleNumber".to_string(),
@@ -175,7 +240,7 @@ impl LicensingModels {
     }
 }
 
-/// Chart reports (usage and revenue).
+/// Chart reports of usage and revenue (`client.reporting`).
 #[derive(Clone)]
 pub struct Reporting {
     client: Arc<Inner>,
@@ -186,8 +251,8 @@ impl Reporting {
         Self { client }
     }
 
-    /// Fetch a report: `requests-day`, `licenses-revenue-day` or `revenue-license-type`.
-    /// Filter keys per the API: `start`, `end`, `unit`.
+    /// A chart report; see [`crate::constants::report`] for the names. Filter keys include the
+    /// period (`start`, `end`) and `unit`.
     pub fn get(&self, report_name: &str, filter: Option<&Filter>) -> Result<Chart> {
         let path = format!("reporting/{}", quote_segment(report_name)?);
         let query = filter_query(filter);
