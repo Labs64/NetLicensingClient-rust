@@ -1,0 +1,312 @@
+//! Parsing of the NetLicensing JSON envelope and of the property lists inside it.
+
+use serde::de::DeserializeOwned;
+use serde_json::map::Entry;
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Info, Result};
+
+/// Deepest nesting accepted for `<list>`-style items; deeper responses are refused.
+const MAX_LIST_DEPTH: usize = 64;
+
+#[derive(Debug, Default)]
+pub(crate) struct Envelope {
+    pub(crate) infos: Vec<Info>,
+    pub(crate) items: Vec<Item>,
+    pub(crate) page: PageMeta,
+    pub(crate) ttl: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Item {
+    pub(crate) kind: Option<String>,
+    pub(crate) properties: Map<String, Value>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PageMeta {
+    pub(crate) page_number: Option<i64>,
+    pub(crate) items_number: Option<i64>,
+    pub(crate) total_pages: Option<i64>,
+    pub(crate) total_items: Option<i64>,
+    pub(crate) has_next: bool,
+}
+
+pub(crate) fn parse(body: &str) -> Result<Envelope> {
+    if body.trim().is_empty() {
+        return Ok(Envelope::default());
+    }
+    let root: Value = serde_json::from_str(body)
+        .map_err(|error| Error::InvalidResponse(format!("invalid JSON: {error}")))?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| Error::InvalidResponse("expected a JSON object".into()))?;
+    if !object.contains_key("infos") && !object.contains_key("items") {
+        return Err(Error::InvalidResponse(
+            "not a NetLicensing response envelope".into(),
+        ));
+    }
+
+    let infos = members(object.get("infos").and_then(|infos| infos.get("info")))
+        .into_iter()
+        .filter_map(|info| info.as_object())
+        .map(|info| Info {
+            id: text(info.get("id")),
+            kind: text(info.get("type")).map(|kind| kind.to_ascii_uppercase()),
+            value: text(info.get("value")),
+        })
+        .collect();
+
+    let mut page = PageMeta::default();
+    let mut items = Vec::new();
+    if let Some(list) = object.get("items").and_then(Value::as_object) {
+        page = PageMeta {
+            page_number: integer(list.get("pagenumber")),
+            items_number: integer(list.get("itemsnumber")),
+            total_pages: integer(list.get("totalpages")),
+            total_items: integer(list.get("totalitems")),
+            has_next: boolean(list.get("hasnext")).unwrap_or(false),
+        };
+        for item in members(list.get("item")) {
+            items.push(parse_item(item)?);
+        }
+    }
+
+    Ok(Envelope {
+        infos,
+        items,
+        page,
+        ttl: object.get("ttl").filter(|value| !value.is_null()).cloned(),
+    })
+}
+
+fn parse_item(value: &Value) -> Result<Item> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::InvalidResponse("item is not a JSON object".into()))?;
+    Ok(Item {
+        kind: text(object.get("type")),
+        properties: flatten(object, 0)?,
+    })
+}
+
+fn flatten(object: &Map<String, Value>, depth: usize) -> Result<Map<String, Value>> {
+    if depth > MAX_LIST_DEPTH {
+        return Err(Error::InvalidResponse(format!(
+            "list elements nested deeper than {MAX_LIST_DEPTH} levels"
+        )));
+    }
+    let mut result = Map::new();
+    for property in members(object.get("property")) {
+        let Some(property) = property.as_object() else {
+            continue;
+        };
+        let Some(name) = property.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        result.insert(name.to_string(), cast(property.get("value")));
+    }
+    for list in members(object.get("list")) {
+        let Some(list) = list.as_object() else {
+            continue;
+        };
+        let Some(name) = list.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let child = Value::Object(flatten(list, depth + 1)?);
+        match result.entry(name.to_string()) {
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                Value::Array(items) => items.push(child),
+                value => *value = Value::Array(vec![child]),
+            },
+            Entry::Vacant(entry) => {
+                entry.insert(Value::Array(vec![child]));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// The API sends every property value as a string; booleans and nulls are restored, and JSON
+/// objects/arrays inside a property are decoded like the other NetLicensing clients do.
+fn cast(value: Option<&Value>) -> Value {
+    match value {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            match trimmed {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                "null" => Value::Null,
+                _ if trimmed.starts_with('{') || trimmed.starts_with('[') => {
+                    serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(text.clone()))
+                }
+                _ => Value::String(text.clone()),
+            }
+        }
+        Some(value) => value.clone(),
+    }
+}
+
+fn members(value: Option<&Value>) -> Vec<&Value> {
+    match value {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(value) => vec![value],
+    }
+}
+
+fn text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn integer(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn boolean(value: Option<&Value>) -> Option<bool> {
+    match value? {
+        Value::Bool(value) => Some(*value),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(true),
+            "false" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => number.as_i64().map(|value| value != 0),
+        _ => None,
+    }
+}
+
+impl Envelope {
+    pub(crate) fn errors(&self) -> impl Iterator<Item = &Info> {
+        self.infos.iter().filter(|info| info.is_error())
+    }
+
+    pub(crate) fn models<T: DeserializeOwned>(&self, item_type: &str) -> Result<Vec<T>> {
+        self.items
+            .iter()
+            .filter(|item| item.kind.as_deref() == Some(item_type))
+            .map(|item| {
+                serde_json::from_value(Value::Object(item.properties.clone())).map_err(|error| {
+                    Error::InvalidResponse(format!("cannot parse {item_type} item: {error}"))
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn model<T: DeserializeOwned>(&self, item_type: &str) -> Result<T> {
+        self.models(item_type)?.into_iter().next().ok_or_else(|| {
+            Error::InvalidResponse(format!(
+                "response did not contain an item of type {item_type}"
+            ))
+        })
+    }
+
+    pub(crate) fn first_item(&self, item_type: &str) -> Option<&Item> {
+        self.items
+            .iter()
+            .find(|item| item.kind.as_deref() == Some(item_type))
+    }
+
+    pub(crate) fn page<T: DeserializeOwned>(
+        &self,
+        item_type: &str,
+    ) -> Result<crate::models::Page<T>> {
+        Ok(crate::models::Page {
+            items: self.models(item_type)?,
+            page_number: self.page.page_number,
+            items_number: self.page.items_number,
+            total_pages: self.page.total_pages,
+            total_items: self.page.total_items,
+            has_next: self.page.has_next,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Default, Deserialize, PartialEq)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Entity {
+        number: Option<String>,
+        active: Option<bool>,
+        quantity: Option<String>,
+    }
+
+    const BODY: &str = r#"{
+        "infos": {"info": {"id": "methodIsDeprecated", "type": "warning", "value": "deprecated"}},
+        "items": {
+            "pagenumber": "1", "itemsnumber": "2", "totalpages": "3", "totalitems": "5", "hasnext": "true",
+            "item": [
+                {"type": "Entity", "property": [
+                    {"name": "number", "value": "E-1"},
+                    {"name": "active", "value": "true"},
+                    {"name": "quantity", "value": "7"},
+                    {"name": "custom", "value": "{\"a\":1}"}
+                ], "list": [{"name": "children", "property": [{"name": "number", "value": "C-1"}]}]},
+                {"type": "Other", "property": []}
+            ]
+        },
+        "ttl": 3600
+    }"#;
+
+    #[test]
+    fn parses_infos_items_and_paging() {
+        let envelope = parse(BODY).unwrap();
+        assert_eq!(envelope.infos.len(), 1);
+        assert_eq!(envelope.infos[0].kind.as_deref(), Some("WARNING"));
+        assert_eq!(envelope.page.page_number, Some(1));
+        assert_eq!(envelope.page.total_items, Some(5));
+        assert!(envelope.page.has_next);
+        assert_eq!(envelope.ttl, Some(Value::from(3600)));
+
+        let items: Vec<Entity> = envelope.models("Entity").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0],
+            Entity {
+                number: Some("E-1".into()),
+                active: Some(true),
+                quantity: Some("7".into())
+            }
+        );
+
+        let raw = &envelope.first_item("Entity").unwrap().properties;
+        assert_eq!(raw.get("custom"), Some(&serde_json::json!({"a": 1})));
+        assert_eq!(
+            raw.get("children"),
+            Some(&serde_json::json!([{"number": "C-1"}]))
+        );
+    }
+
+    #[test]
+    fn missing_item_is_an_error() {
+        let envelope = parse(BODY).unwrap();
+        assert!(matches!(
+            envelope.model::<Entity>("Missing"),
+            Err(Error::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn non_envelope_is_refused() {
+        assert!(matches!(
+            parse(r#"{"foo": 1}"#),
+            Err(Error::InvalidResponse(_))
+        ));
+        assert!(matches!(parse("not json"), Err(Error::InvalidResponse(_))));
+        assert!(parse("").is_ok());
+    }
+}
