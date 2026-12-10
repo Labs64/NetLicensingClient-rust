@@ -111,12 +111,9 @@ impl NetLicensingClient {
                 "public_key needs the \"signature\" feature of the netlicensing crate".into(),
             ));
         }
-        let mut builder = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .timeout(config.timeout)
             .connect_timeout(config.connect_timeout);
-        if !config.verify {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
         let http = builder
             .build()
             .map_err(|error| Error::Validation(format!("cannot build HTTP client: {error}")))?;

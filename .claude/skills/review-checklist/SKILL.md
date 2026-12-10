@@ -24,6 +24,8 @@ ids against it, not against memory or another client.
   outside the signed data cannot reach the caller. Keep that.
 - Every XML parse disallows DTDs and limits the node count. Namespace prefixes bound to the same URI are refused
   (roxmltree keeps no element prefixes).
+- TLS certificates are always verified; there is deliberately no opt-out (code scanning alert
+  rust/disabled-certificate-check). Tests use plain HTTP mock servers instead.
 - Never commit private keys or real API keys. The demo generates its key pair at run time.
 
 ## Compatibility promises

@@ -47,8 +47,6 @@ pub struct Config {
     pub retry_backoff: Duration,
     /// Longest `Retry-After` the client is willing to sleep; a longer one fails the call instead.
     pub max_retry_after: Duration,
-    /// TLS certificate verification. Turn it off only for a local test server.
-    pub verify: bool,
     /// Extra headers sent with every request.
     pub headers: Vec<(String, String)>,
 }
@@ -66,7 +64,6 @@ impl Default for Config {
             retries: DEFAULT_RETRIES,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
-            verify: true,
             headers: Vec::new(),
         }
     }
@@ -85,7 +82,6 @@ impl fmt::Debug for Config {
             .field("retries", &self.retries)
             .field("retry_backoff", &self.retry_backoff)
             .field("max_retry_after", &self.max_retry_after)
-            .field("verify", &self.verify)
             .field("headers", &self.headers)
             .finish()
     }
@@ -109,14 +105,6 @@ impl Config {
                 .unwrap_or(DEFAULT_RETRIES),
             retry_backoff: env_duration("NETLICENSING_RETRY_BACKOFF", DEFAULT_RETRY_BACKOFF),
             max_retry_after: env_duration("NETLICENSING_MAX_RETRY_AFTER", DEFAULT_MAX_RETRY_AFTER),
-            verify: env_string("NETLICENSING_VERIFY")
-                .map(|value| {
-                    !matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "0" | "false" | "no" | "off"
-                    )
-                })
-                .unwrap_or(true),
             ..Self::default()
         };
         config.validate()?;
@@ -218,7 +206,6 @@ mod tests {
             ("NETLICENSING_RETRIES", "x"),
             ("NETLICENSING_RETRY_BACKOFF", "0"),
             ("NETLICENSING_MAX_RETRY_AFTER", "NaN"),
-            ("NETLICENSING_VERIFY", "off"),
         ];
         for (name, value) in variables {
             env::set_var(name, value);
@@ -235,7 +222,6 @@ mod tests {
         assert_eq!(config.retries, DEFAULT_RETRIES);
         assert_eq!(config.retry_backoff, Duration::ZERO);
         assert_eq!(config.max_retry_after, DEFAULT_MAX_RETRY_AFTER);
-        assert!(!config.verify);
         assert!(config.username.is_none());
     }
 
