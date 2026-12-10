@@ -50,5 +50,5 @@ ids against it, not against memory or another client.
 ## Release
 
 - The version is in `Cargo.toml` (sent in the User-Agent). Bump it on master, then run
-  `netlicensing-rust-release.yml` by hand: CI, crates.io publish with trusted publishing, tag and GitHub release with
+  `netlicensing-rust-release.yml` by hand: CI, crates.io publish with the `CARGO_REGISTRY_TOKEN` secret of the `crates` environment, tag and GitHub release with
   generated notes. Edit the notes into "New", "Fixed", "Behaviour change". No CHANGELOG.md.
