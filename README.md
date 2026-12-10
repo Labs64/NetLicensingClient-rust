@@ -5,6 +5,7 @@
 Official Rust client, built for [Labs64 NetLicensing](https://netlicensing.io).
 
 [![CI](https://github.com/Labs64/NetLicensingClient-rust/actions/workflows/rust-ci.yml/badge.svg?branch=master)](https://github.com/Labs64/NetLicensingClient-rust/actions/workflows/rust-ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/netlicensing.svg)](https://crates.io/crates/netlicensing)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://github.com/Labs64/NetLicensingClient-rust/blob/master/LICENSE)
 [![Wiki](https://img.shields.io/badge/Documentation-Wiki-AB6543.svg)](https://netlicensing.io/wiki/)
 
@@ -12,11 +13,11 @@ Validate licenses in your application, and manage products, customers and licens
 
 ## Install
 
-The client is a draft and not on crates.io yet, so its API may change. Add it from GitHub:
-
 ```sh
-cargo add netlicensing --git https://github.com/Labs64/NetLicensingClient-rust
+cargo add netlicensing
 ```
+
+The client is 0.x, so the API may change between minor releases.
 
 ## Quickstart
 
