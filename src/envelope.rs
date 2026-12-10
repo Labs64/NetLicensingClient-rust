@@ -403,6 +403,39 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "signature")]
+    #[test]
+    fn parses_xml_envelopes() {
+        let xml = r#"<?xml version="1.0"?><ns2:netlicensing xmlns:ns2="http://netlicensing.labs64.com/schema/context" ttl="2026-12-10T13:05:09.219Z"><ns2:infos><ns2:info id="Note" type="info">hello</ns2:info></ns2:infos><ns2:items pagenumber="0" itemsnumber="1" totalpages="2" totalitems="3" hasnext="true"><ns2:item type="Entity"><ns2:property name="number">E-1</ns2:property><ns2:property name="active">true</ns2:property><ns2:list name="children"><ns2:property name="number">C-1</ns2:property><ns2:list name="grandchildren"><ns2:property name="number">G-1</ns2:property></ns2:list></ns2:list><ns2:list name="children"><ns2:property name="number">C-2</ns2:property></ns2:list></ns2:item></ns2:items></ns2:netlicensing>"#;
+        let envelope = parse_xml(xml).unwrap();
+        assert_eq!(envelope.ttl.as_deref(), Some("2026-12-10T13:05:09.219Z"));
+        assert_eq!(envelope.infos[0].kind.as_deref(), Some("INFO"));
+        assert_eq!(envelope.infos[0].value.as_deref(), Some("hello"));
+        assert_eq!(envelope.page.total_items, Some(3));
+        assert!(envelope.page.has_next);
+        let properties = &envelope.first_item("Entity").unwrap().properties;
+        assert_eq!(properties["active"], Value::Bool(true));
+        assert_eq!(
+            properties["children"],
+            serde_json::json!([
+                {"number": "C-1", "grandchildren": [{"number": "G-1"}]},
+                {"number": "C-2"}
+            ])
+        );
+        assert!(parse_xml("<other/>").is_err());
+        assert!(parse_xml("<netlicensing").is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        let mut item = serde_json::json!({"type": "Entity", "property": []});
+        for _ in 0..70 {
+            item = serde_json::json!({"name": "l", "list": [item]});
+        }
+        let body = serde_json::json!({"items": {"item": [{"type": "Entity", "list": [item]}]}});
+        assert!(parse(&body.to_string()).is_err());
+    }
+
     #[test]
     fn non_envelope_is_refused() {
         assert!(matches!(
@@ -411,5 +444,7 @@ mod tests {
         ));
         assert!(matches!(parse("not json"), Err(Error::InvalidResponse(_))));
         assert!(parse("").is_ok());
+        assert!(parse("[1]").is_err());
+        assert!(parse(r#"{"items": {"item": [1]}}"#).is_err());
     }
 }

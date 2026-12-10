@@ -130,3 +130,42 @@ impl Error {
         matches!(self, Error::NotFound(_))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_api_errors_have_no_api_details() {
+        let error = Error::Timeout("GET product".into());
+        assert!(error.api_error().is_none());
+        assert_eq!(error.status_code(), None);
+        assert_eq!(error.error_id(), None);
+        assert_eq!(error.retry_after(), None);
+        assert!(error.infos().is_empty());
+        assert!(!error.is_not_found());
+        assert_eq!(
+            error.to_string(),
+            "NetLicensing request timed out: GET product"
+        );
+    }
+
+    #[test]
+    fn api_errors_display_status_message_and_id() {
+        let error = Error::RateLimited(Box::new(ApiError {
+            status_code: 429,
+            error_id: Some("RateLimitException".into()),
+            message: "Too many requests".into(),
+            infos: Vec::new(),
+            retry_after: Some(2.0),
+            netlicensing_response: true,
+            method: "GET".into(),
+            path: "product".into(),
+        }));
+        assert_eq!(
+            error.to_string(),
+            "NetLicensing rate limit exceeded: HTTP 429: Too many requests (RateLimitException)"
+        );
+        assert_eq!(error.retry_after(), Some(2.0));
+    }
+}

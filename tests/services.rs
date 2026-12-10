@@ -651,3 +651,41 @@ fn vendor_credentials_and_extra_headers_are_sent() {
     let debug = format!("{client:?}");
     assert!(debug.contains(r#"password: Some("***")"#), "{debug}");
 }
+
+#[test]
+fn writes_are_retried_only_when_the_connection_failed() {
+    // Nothing listens on this port: the request never reached a server, so even a write retries.
+    let client = NetLicensingClient::with_config(Config {
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: Some("key".into()),
+        retries: 2,
+        retry_backoff: Duration::from_millis(1),
+        ..Config::default()
+    })
+    .unwrap();
+    let error = client.products.create(&Product::default()).unwrap_err();
+    assert!(matches!(error, Error::Network(_)), "{error:?}");
+
+    let server = MockServer::start();
+    let write = server.mock(|when, then| {
+        when.method(POST).path("/product");
+        then.status(503);
+    });
+    let client = NetLicensingClient::with_config(Config {
+        base_url: server.base_url(),
+        api_key: Some("key".into()),
+        retries: 2,
+        retry_backoff: Duration::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    assert_eq!(
+        client
+            .products
+            .create(&Product::default())
+            .unwrap_err()
+            .status_code(),
+        Some(503)
+    );
+    assert_eq!(write.calls(), 1);
+}

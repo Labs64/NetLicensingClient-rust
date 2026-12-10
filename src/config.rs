@@ -208,6 +208,68 @@ mod tests {
     }
 
     #[test]
+    fn from_env_reads_every_variable_and_ignores_bad_values() {
+        // The only test that touches the environment, so no other test races with it.
+        let variables = [
+            ("NETLICENSING_BASE_URL", "https://example.test/rest"),
+            ("NETLICENSING_API_KEY", " key "),
+            ("NETLICENSING_TIMEOUT", "1.5"),
+            ("NETLICENSING_CONNECT_TIMEOUT", "-3"),
+            ("NETLICENSING_RETRIES", "x"),
+            ("NETLICENSING_RETRY_BACKOFF", "0"),
+            ("NETLICENSING_MAX_RETRY_AFTER", "NaN"),
+            ("NETLICENSING_VERIFY", "off"),
+        ];
+        for (name, value) in variables {
+            env::set_var(name, value);
+        }
+        let config = Config::from_env();
+        for (name, _) in variables {
+            env::remove_var(name);
+        }
+        let config = config.unwrap();
+        assert_eq!(config.base_url, "https://example.test/rest");
+        assert_eq!(config.api_key.as_deref(), Some("key"));
+        assert_eq!(config.timeout, Duration::from_millis(1500));
+        assert_eq!(config.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+        assert_eq!(config.retries, DEFAULT_RETRIES);
+        assert_eq!(config.retry_backoff, Duration::ZERO);
+        assert_eq!(config.max_retry_after, DEFAULT_MAX_RETRY_AFTER);
+        assert!(!config.verify);
+        assert!(config.username.is_none());
+    }
+
+    #[test]
+    fn invalid_configurations_are_refused() {
+        let invalid = [
+            Config {
+                base_url: "ftp://example.test".into(),
+                ..Config::default()
+            },
+            Config {
+                username: Some("user".into()),
+                ..Config::default()
+            },
+            Config {
+                timeout: Duration::ZERO,
+                ..Config::default()
+            },
+            Config {
+                public_key: Some("PEM".into()),
+                username: Some("user".into()),
+                password: Some("password".into()),
+                ..Config::default()
+            },
+        ];
+        for config in invalid {
+            assert!(
+                matches!(config.validate(), Err(Error::Validation(_))),
+                "{config:?}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_api_key_is_refused() {
         let config = Config {
             api_key: Some("  ".into()),

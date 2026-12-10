@@ -583,6 +583,194 @@ mod tests {
         assert!(Canonicalizer::new(false, None).document(&document).is_err());
     }
 
+    use aws_lc_rs::encoding::AsDer;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{KeyPair, RsaKeyPair, RSA_PKCS1_SHA256};
+
+    const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+    const SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
+
+    struct Signer {
+        key_pair: RsaKeyPair,
+        public_key: PublicKey,
+    }
+
+    impl Signer {
+        fn new() -> Self {
+            let key_pair = RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+            let der = key_pair.public_key().as_der().unwrap();
+            let pem = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
+            Self {
+                public_key: PublicKey::from_pem(&pem).unwrap(),
+                key_pair,
+            }
+        }
+
+        /// A document signed like NetLicensing does, with `signed_info_extra` appended to
+        /// SignedInfo and `signature_extra` to Signature.
+        fn sign(
+            &self,
+            c14n: &str,
+            transforms: &str,
+            signed_info_extra: &str,
+            signature_extra: &str,
+        ) -> String {
+            let template = |digest: &str, value: &str| {
+                format!(
+                    r#"<ns2:netlicensing xmlns="{DSIG}" xmlns:ns2="urn:ctx" ttl="2030-01-01T00:00:00Z"><Signature><SignedInfo><CanonicalizationMethod Algorithm="{c14n}"/><SignatureMethod Algorithm="{RSA_SHA256}"/><Reference URI=""><Transforms>{transforms}</Transforms><DigestMethod Algorithm="{SHA256}"/><DigestValue>{digest}</DigestValue></Reference>{signed_info_extra}</SignedInfo><SignatureValue>{value}</SignatureValue>{signature_extra}</Signature><ns2:items><ns2:item type="ProductModuleValidation"><ns2:property name="valid">true</ns2:property></ns2:item></ns2:items></ns2:netlicensing>"#
+                )
+            };
+            let engine = base64::engine::general_purpose::STANDARD;
+            let draft = template("AA==", "AA==");
+            let document = Document::parse(&draft).unwrap();
+            let signature = document.root_element().first_child().unwrap();
+            let canonical = Canonicalizer::new(false, Some(signature.id()))
+                .document(&document)
+                .unwrap();
+            let digest = engine.encode(digest::digest(&digest::SHA256, canonical.as_bytes()));
+
+            let with_digest = template(&digest, "AA==");
+            let document = Document::parse(&with_digest).unwrap();
+            let signed_info = document
+                .root_element()
+                .first_child()
+                .unwrap()
+                .first_child()
+                .unwrap();
+            let bytes = Canonicalizer::new(c14n == C14N_WITH_COMMENTS, None)
+                .subtree(signed_info)
+                .unwrap();
+            let mut value = vec![0; self.key_pair.public_modulus_len()];
+            self.key_pair
+                .sign(
+                    &RSA_PKCS1_SHA256,
+                    &SystemRandom::new(),
+                    bytes.as_bytes(),
+                    &mut value,
+                )
+                .unwrap();
+            template(&digest, &engine.encode(value))
+        }
+    }
+
+    fn enveloped() -> String {
+        format!(r#"<Transform Algorithm="{ENVELOPED}"/>"#)
+    }
+
+    fn error(xml: &str, key: &PublicKey) -> String {
+        match verify(xml, key) {
+            Err(Error::Signature(message)) => message,
+            other => panic!("expected a signature error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sha256_signatures_with_both_canonicalizations_verify() {
+        let signer = Signer::new();
+        for c14n in [C14N, C14N_WITH_COMMENTS] {
+            let transforms = format!(r#"{}<Transform Algorithm="{C14N}"/>"#, enveloped());
+            let xml = signer.sign(
+                c14n,
+                &transforms,
+                "",
+                "<KeyInfo><KeyName>ignored</KeyName></KeyInfo>",
+            );
+            let signed = verify(&xml, &signer.public_key).unwrap();
+            assert!(!signed.contains("Signature"));
+            assert!(signed.contains(r#"<ns2:property name="valid">true</ns2:property>"#));
+        }
+    }
+
+    #[test]
+    fn structure_outside_the_profile_is_refused() {
+        let signer = Signer::new();
+        let key = &signer.public_key;
+        let cases = [
+            (
+                signer.sign("urn:other-c14n", &enveloped(), "", ""),
+                "unsupported canonicalization",
+            ),
+            (
+                signer.sign(C14N, &enveloped(), "<Reference URI=\"\"/>", ""),
+                "one Reference",
+            ),
+            (
+                signer.sign(C14N, &enveloped(), "", "<Object/>"),
+                "at most a ds:KeyInfo",
+            ),
+            (
+                signer.sign(C14N, "<Transform/>", "", ""),
+                "has no Algorithm",
+            ),
+            (
+                signer.sign(C14N, "<Other/>", "", ""),
+                "ds:Transform expected",
+            ),
+            (
+                signer.sign(
+                    C14N,
+                    &format!(r#"<Transform Algorithm="{ENVELOPED}"><XPath/></Transform>"#),
+                    "",
+                    "",
+                ),
+                "parameters are not supported",
+            ),
+        ];
+        for (xml, expected) in cases {
+            let message = error(&xml, key);
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+
+        let valid = signer.sign(C14N, &enveloped(), "", "");
+        let replace = |from: &str, to: &str| valid.replacen(from, to, 1);
+        let cases = [
+            (replace(SHA256, "urn:md5"), "unsupported digest"),
+            (replace("<DigestMethod", "<Other"), ""),
+            (
+                replace("<SignatureValue>", "<SignatureValue><x/>"),
+                "base64",
+            ),
+            (
+                replace("<SignatureValue>", "<SignatureValue>!"),
+                "not base64",
+            ),
+            (
+                replace("<Signature>", "<Signature>text"),
+                "unexpected content",
+            ),
+            (
+                replace("<SignedInfo>", "<SignedInfo><!--c-->"),
+                "unexpected content",
+            ),
+            (
+                replace(
+                    r#"ttl="2030-01-01T00:00:00Z""#,
+                    r#"ttl="2030-01-01T00:00:00Z" xml:lang="en""#,
+                ),
+                "xml:* attributes",
+            ),
+        ];
+        for (xml, expected) in cases {
+            let message = error(&xml, key);
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+    }
+
+    #[test]
+    fn signature_with_empty_value_is_refused() {
+        let signer = Signer::new();
+        let xml = signer.sign(C14N, &enveloped(), "", "");
+        let start = xml.find("<SignatureValue>").unwrap() + "<SignatureValue>".len();
+        let end = xml.find("</SignatureValue>").unwrap();
+        let empty = format!("{}{}", &xml[..start], &xml[end..]);
+        assert!(error(&empty, &signer.public_key).contains("empty"));
+    }
+
+    #[test]
+    fn public_key_debug_hides_the_key() {
+        assert_eq!(format!("{:?}", Signer::new().public_key), "PublicKey(RSA)");
+    }
+
     #[test]
     fn private_keys_and_garbage_are_refused_as_public_keys() {
         assert!(PublicKey::from_pem(

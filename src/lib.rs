@@ -67,6 +67,6 @@ pub use signature::PublicKey;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // The README examples compile as doctests.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "signature"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

@@ -1163,6 +1163,102 @@ mod tests {
     }
 
     #[test]
+    fn lenient_fields_accept_every_shape_the_api_sends() {
+        let template: LicenseTemplate = serde_json::from_value(serde_json::json!({
+            "price": 9.9, "quantity": 5, "timeVolume": "null", "maxSessions": " ", "hidden": true,
+            "discountAmount": true, "minCartTotal": {"x": 1}
+        }))
+        .unwrap();
+        assert_eq!(template.price.as_deref(), Some("9.9"));
+        assert_eq!(template.quantity, Some(5));
+        assert_eq!(template.time_volume, None);
+        assert_eq!(template.max_sessions, None);
+        assert_eq!(template.discount_amount.as_deref(), Some("true"));
+        assert_eq!(template.min_cart_total, None);
+
+        for (value, expected) in [
+            (serde_json::json!("yes"), Some(true)),
+            (serde_json::json!("0"), Some(false)),
+            (serde_json::json!(1), Some(true)),
+            (serde_json::json!("maybe"), None),
+            (serde_json::json!(null), None),
+        ] {
+            let validation: ProductModuleValidation =
+                serde_json::from_value(serde_json::json!({ "valid": value })).unwrap();
+            assert_eq!(validation.valid, expected);
+        }
+
+        let bundle: Bundle = serde_json::from_value(
+            serde_json::json!({"licenseTemplateNumbers": ["T1", 2, true, null], "staleLicenseTemplateNumbers": 7}),
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.license_template_numbers,
+            Some(vec!["T1".into(), "2".into(), "true".into()])
+        );
+        assert_eq!(
+            bundle.stale_license_template_numbers,
+            Some(vec!["7".into()])
+        );
+    }
+
+    #[test]
+    fn single_nested_lists_and_incomplete_discounts_are_read() {
+        let product: Product = serde_json::from_value(serde_json::json!({
+            "discount": {"totalPrice": "10.00", "currency": "EUR", "amountFix": "1.00"}
+        }))
+        .unwrap();
+        assert_eq!(product.discounts.unwrap().len(), 1);
+        let product: Product = serde_json::from_value(serde_json::json!({
+            "discount": [{"totalPrice": "10.00", "currency": "EUR"}, "x"]
+        }))
+        .unwrap();
+        assert_eq!(product.discounts, Some(Vec::new()));
+        let product: Product =
+            serde_json::from_value(serde_json::json!({"discount": null})).unwrap();
+        assert_eq!(product.discounts, None);
+        let transaction: Transaction =
+            serde_json::from_value(serde_json::json!({"licenseTransactionJoin": null})).unwrap();
+        assert_eq!(transaction.license_transaction_joins, None);
+    }
+
+    #[test]
+    fn pages_iterate_and_extra_reads_text() {
+        let page = Page {
+            items: vec![1, 2],
+            ..Page::default()
+        };
+        assert_eq!(page.len(), 2);
+        assert!(!page.is_empty());
+        assert_eq!(page.iter().sum::<i32>(), 3);
+        assert_eq!((&page).into_iter().count(), 2);
+        assert_eq!(page.into_iter().collect::<Vec<_>>(), vec![1, 2]);
+
+        let mut extra = Extra::default();
+        assert!(extra.is_empty());
+        extra.insert("n", 5);
+        extra.insert("b", true);
+        extra.insert("o", serde_json::json!({}));
+        assert_eq!(extra.get_str("n").as_deref(), Some("5"));
+        assert_eq!(extra.get_str("b").as_deref(), Some("true"));
+        assert_eq!(extra.get_str("o"), None);
+    }
+
+    #[test]
+    fn charts_read_properties_and_series() {
+        let chart: Chart = serde_json::from_value(serde_json::json!({
+            "Properties": [{"unit": "day", "start": 1}],
+            "RequestsPerDay": [{"data": "[[1, 2]]"}],
+            "Other": [{"data": [[3, 4]]}, {"no": "data"}]
+        }))
+        .unwrap();
+        assert_eq!(chart.properties["start"], "1");
+        assert_eq!(chart.series("RequestsPerDay").unwrap().data[0][1], 2);
+        assert_eq!(chart.series("Other").unwrap().data[0][0], 3);
+        assert!(chart.series("Missing").is_none());
+    }
+
+    #[test]
     fn token_debug_masks_the_private_key() {
         let token = Token {
             private_key: Some("top-secret".into()),
