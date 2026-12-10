@@ -6,11 +6,17 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 
+/// The NetLicensing API.
 pub const DEFAULT_BASE_URL: &str = "https://go.netlicensing.io/core/v2/rest";
+/// Time for a whole request.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time to connect.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Retries of a failed request.
 pub const DEFAULT_RETRIES: u32 = 2;
+/// Wait before the first retry; it doubles with each further retry.
 pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+/// Longest `Retry-After` the client waits for.
 pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Configuration of a [`crate::NetLicensingClient`].
@@ -19,19 +25,29 @@ pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// `..Default::default()` never touches the environment.
 #[derive(Clone)]
 pub struct Config {
+    /// API base URL; [`DEFAULT_BASE_URL`] unless you test against a mock.
     pub base_url: String,
-    /// API key, sent as Basic auth user `apiKey`. Do not set it together with username/password.
+    /// API key, sent as Basic auth user `apiKey`. Takes precedence over username/password.
     pub api_key: Option<String>,
+    /// Vendor username (Basic auth). Use API keys in software you ship.
     pub username: Option<String>,
+    /// Vendor password.
     pub password: Option<String>,
+    /// PEM public key that matches the `privateKey` of the API key. When set, every validation
+    /// asks for the signed XML response and fails unless its signature matches. Needs `api_key`
+    /// and the `signature` feature (on by default).
+    pub public_key: Option<String>,
+    /// Time for a whole request.
     pub timeout: Duration,
+    /// Time to connect.
     pub connect_timeout: Duration,
     /// Number of retries (a value of `2` means at most three attempts).
     pub retries: u32,
+    /// Wait before the first retry; it doubles with each further retry.
     pub retry_backoff: Duration,
     /// Longest `Retry-After` the client is willing to sleep; a longer one fails the call instead.
     pub max_retry_after: Duration,
-    /// TLS certificate verification.
+    /// TLS certificate verification. Turn it off only for a local test server.
     pub verify: bool,
     /// Extra headers sent with every request.
     pub headers: Vec<(String, String)>,
@@ -44,6 +60,7 @@ impl Default for Config {
             api_key: None,
             username: None,
             password: None,
+            public_key: None,
             timeout: DEFAULT_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             retries: DEFAULT_RETRIES,
@@ -62,6 +79,7 @@ impl fmt::Debug for Config {
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("public_key", &self.public_key.as_ref().map(|_| "PEM"))
             .field("timeout", &self.timeout)
             .field("connect_timeout", &self.connect_timeout)
             .field("retries", &self.retries)
@@ -119,6 +137,11 @@ impl Config {
         {
             return Err(Error::Validation(
                 "api_key must not be empty; use None to authenticate with username/password".into(),
+            ));
+        }
+        if self.public_key.is_some() && self.api_key.is_none() {
+            return Err(Error::Validation(
+                "public_key needs api_key: NetLicensing signs validation responses only for API keys with a privateKey".into(),
             ));
         }
         if self.username.is_some() != self.password.is_some() {
@@ -182,6 +205,68 @@ mod tests {
         .normalized()
         .unwrap();
         assert_eq!(config.base_url, "https://example.test/rest");
+    }
+
+    #[test]
+    fn from_env_reads_every_variable_and_ignores_bad_values() {
+        // The only test that touches the environment, so no other test races with it.
+        let variables = [
+            ("NETLICENSING_BASE_URL", "https://example.test/rest"),
+            ("NETLICENSING_API_KEY", " key "),
+            ("NETLICENSING_TIMEOUT", "1.5"),
+            ("NETLICENSING_CONNECT_TIMEOUT", "-3"),
+            ("NETLICENSING_RETRIES", "x"),
+            ("NETLICENSING_RETRY_BACKOFF", "0"),
+            ("NETLICENSING_MAX_RETRY_AFTER", "NaN"),
+            ("NETLICENSING_VERIFY", "off"),
+        ];
+        for (name, value) in variables {
+            env::set_var(name, value);
+        }
+        let config = Config::from_env();
+        for (name, _) in variables {
+            env::remove_var(name);
+        }
+        let config = config.unwrap();
+        assert_eq!(config.base_url, "https://example.test/rest");
+        assert_eq!(config.api_key.as_deref(), Some("key"));
+        assert_eq!(config.timeout, Duration::from_millis(1500));
+        assert_eq!(config.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
+        assert_eq!(config.retries, DEFAULT_RETRIES);
+        assert_eq!(config.retry_backoff, Duration::ZERO);
+        assert_eq!(config.max_retry_after, DEFAULT_MAX_RETRY_AFTER);
+        assert!(!config.verify);
+        assert!(config.username.is_none());
+    }
+
+    #[test]
+    fn invalid_configurations_are_refused() {
+        let invalid = [
+            Config {
+                base_url: "ftp://example.test".into(),
+                ..Config::default()
+            },
+            Config {
+                username: Some("user".into()),
+                ..Config::default()
+            },
+            Config {
+                timeout: Duration::ZERO,
+                ..Config::default()
+            },
+            Config {
+                public_key: Some("PEM".into()),
+                username: Some("user".into()),
+                password: Some("password".into()),
+                ..Config::default()
+            },
+        ];
+        for config in invalid {
+            assert!(
+                matches!(config.validate(), Err(Error::Validation(_))),
+                "{config:?}"
+            );
+        }
     }
 
     #[test]

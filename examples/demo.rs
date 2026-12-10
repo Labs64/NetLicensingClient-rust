@@ -1,0 +1,179 @@
+//! Run the main features against the public NetLicensing demo account, then delete everything
+//! the run created.
+//!
+//! ```bash
+//! cargo run --example demo
+//! ```
+//!
+//! It creates a product with a module and a license template, a licensee, a shop token and an
+//! API key, validates the licensee online, signed and offline, and deletes the product (with
+//! everything below it) and the tokens at the end, also after a failure. The API key's key pair
+//! is generated for the run; no private key is stored anywhere.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
+use aws_lc_rs::rsa::KeySize;
+use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
+use base64::Engine;
+use netlicensing::constants::{api_key_role, license_type, licensing_model, token_type};
+use netlicensing::{
+    validate_offline, Config, LicenseTemplate, Licensee, NetLicensingClient, Product,
+    ProductModule, Token, ValidationParameters,
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vendor = NetLicensingClient::with_config(Config {
+        username: Some("demo".into()),
+        password: Some("demo".into()),
+        ..Config::default()
+    })?;
+    let suffix = format!(
+        "{:X}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() % 0xFF_FFFF
+    );
+    let product_number = format!("RS-DEMO-{suffix}");
+    let mut tokens = Vec::new();
+
+    let result = run(&vendor, &product_number, &mut tokens);
+
+    println!("Cleanup");
+    for token in &tokens {
+        report("  delete token", vendor.tokens.delete(token));
+    }
+    report(
+        &format!("  delete product {product_number} with everything below it"),
+        vendor.products.delete_cascade(&product_number),
+    );
+    result
+}
+
+fn run(
+    vendor: &NetLicensingClient,
+    product_number: &str,
+    tokens: &mut Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Setup");
+    let product = vendor.products.create(&Product {
+        number: Some(product_number.into()),
+        name: Some("Rust client demo".into()),
+        version: Some("1.0".into()),
+        active: Some(true),
+        licensee_auto_create: Some(true),
+        ..Product::default()
+    })?;
+    println!(
+        "  product {}",
+        product.number.as_deref().unwrap_or_default()
+    );
+
+    let module_number = format!("{product_number}-M");
+    vendor.product_modules.create(&ProductModule {
+        number: Some(module_number.clone()),
+        product_number: Some(product_number.into()),
+        name: Some("Main feature".into()),
+        licensing_model: Some(licensing_model::TRY_AND_BUY.into()),
+        active: Some(true),
+        ..ProductModule::default()
+    })?;
+    vendor.license_templates.create(&LicenseTemplate {
+        number: Some(format!("{product_number}-T")),
+        product_module_number: Some(module_number.clone()),
+        name: Some("Full version".into()),
+        license_type: Some(license_type::FEATURE.into()),
+        price: Some("0".into()),
+        currency: Some("EUR".into()),
+        automatic: Some(true),
+        active: Some(true),
+        ..LicenseTemplate::default()
+    })?;
+    let licensee_number = format!("{product_number}-L");
+    vendor.licensees.create(&Licensee {
+        number: Some(licensee_number.clone()),
+        product_number: Some(product_number.into()),
+        name: Some("Demo customer".into()),
+        active: Some(true),
+        ..Licensee::default()
+    })?;
+    println!("  module {module_number}, licensee {licensee_number}");
+
+    println!("Validation");
+    let parameters = ValidationParameters::new().product_number(product_number);
+    let result = vendor.validate(&licensee_number, &parameters)?;
+    println!("  online: valid = {}", result.is_valid());
+    if !result.is_valid() {
+        return Err("the licensee should be valid".into());
+    }
+
+    // An API key whose private key signs validation responses; the client checks them with the
+    // public key, here and offline.
+    let key_pair = RsaKeyPair::generate(KeySize::Rsa2048)?;
+    let private_der: Pkcs8V1Der<'_> = key_pair.as_der()?;
+    let public_der: PublicKeyX509Der<'_> = key_pair.public_key().as_der()?;
+    let api_key = vendor.tokens.create(&Token {
+        token_type: Some(token_type::API_KEY.into()),
+        api_key_role: Some(api_key_role::LICENSEE.into()),
+        private_key: Some(pem("PRIVATE KEY", private_der.as_ref())),
+        ..Token::default()
+    })?;
+    let api_key = api_key.number.ok_or("the API key has no number")?;
+    tokens.push(api_key.clone());
+    let public_key = pem("PUBLIC KEY", public_der.as_ref());
+
+    let shipped = NetLicensingClient::with_config(Config {
+        api_key: Some(api_key),
+        public_key: Some(public_key.clone()),
+        ..Config::default()
+    })?;
+    let signed = shipped.validate(
+        &licensee_number,
+        &ValidationParameters {
+            for_offline_use: Some(true),
+            ..parameters
+        },
+    )?;
+    println!(
+        "  signed: valid = {}, signature checked, ttl {}",
+        signed.is_valid(),
+        signed.ttl.as_deref().unwrap_or("-")
+    );
+    let stored = signed.signed_xml.ok_or("no signed response")?;
+    let offline = validate_offline(&stored, &public_key)?;
+    println!("  offline: valid = {}", offline.is_valid());
+
+    println!("Shop");
+    let shop = vendor.tokens.create_shop_token(&licensee_number)?;
+    tokens.push(shop.number.clone().unwrap_or_default());
+    println!(
+        "  checkout link: {}",
+        shop.shop_url.as_deref().unwrap_or("-")
+    );
+
+    println!("Reference data");
+    println!(
+        "  {} licensing models, {} countries",
+        vendor.utility.list_licensing_models()?.len(),
+        vendor.utility.list_countries()?.len()
+    );
+    Ok(())
+}
+
+fn pem(label: &str, der: &[u8]) -> String {
+    let body = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+        .collect();
+    format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        lines.join("\n")
+    )
+}
+
+fn report(step: &str, result: netlicensing::Result<()>) {
+    match result {
+        Ok(()) => println!("{step}: done"),
+        Err(error) => println!("{step}: {error}"),
+    }
+}

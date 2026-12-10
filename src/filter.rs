@@ -13,6 +13,7 @@ pub struct Filter {
 }
 
 impl Filter {
+    /// An empty filter.
     pub fn new() -> Self {
         Self::default()
     }
@@ -23,12 +24,14 @@ impl Filter {
         self
     }
 
+    /// Set `key=value`, replacing an earlier value for the same key.
     pub fn set(&mut self, key: impl Into<String>, value: impl ToString) {
         let key = key.into();
         self.pairs.retain(|(existing, _)| existing != &key);
         self.pairs.push((key, value.to_string()));
     }
 
+    /// The value of the `filter` query parameter.
     pub fn to_query(&self) -> String {
         self.pairs
             .iter()
@@ -49,9 +52,13 @@ impl From<&[(&str, &str)]> for Filter {
 /// Paging and sorting for [`crate::Resource::list_with`]. `page` is 0-based, `items` is the page size.
 #[derive(Debug, Clone, Default)]
 pub struct ListOptions {
+    /// 0-based page index.
     pub page: Option<u32>,
+    /// Items per page, at most 100.
     pub items: Option<u32>,
+    /// Property to sort by, for example `number`.
     pub sort_order: Option<String>,
+    /// `ASC` or `DESC`.
     pub sort_direction: Option<String>,
 }
 

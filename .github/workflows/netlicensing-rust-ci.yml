@@ -1,0 +1,64 @@
+name: Rust Client - CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # "test" is the status check that branch protection requires on master
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - name: Docs
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # tests and the 90% line coverage gate
+      - run: cargo llvm-cov --fail-under-lines 90
+      - run: cargo test --no-default-features
+
+  msrv:
+    name: Build on the minimum Rust version (1.85)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+        env:
+          # pick dependency versions that support the crate's rust-version
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+
+  demo:
+    name: Demo against the live demo account
+    needs: test
+    runs-on: ubuntu-24.04
+    # the demo account is shared: one demo run at a time
+    concurrency: netlicensing-rust-demo
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the demo
+        run: cargo run --example demo

@@ -11,7 +11,7 @@ pub type Form = Vec<(String, String)>;
 /// Serialize an entity for a create/update request.
 ///
 /// `None` fields are skipped, booleans become `true`/`false`, numbers their decimal text, arrays
-/// become repeated keys and nested objects are sent as JSON.
+/// become repeated keys (an empty array one empty value) and nested objects are sent as JSON.
 pub(crate) fn serialize<T: Serialize>(value: &T) -> Result<Form> {
     let value = serde_json::to_value(value)
         .map_err(|error| Error::Validation(format!("cannot serialize entity: {error}")))?;
@@ -23,6 +23,8 @@ pub(crate) fn serialize<T: Serialize>(value: &T) -> Result<Form> {
     for (key, value) in object {
         match value {
             Value::Null => {}
+            // An empty list is sent as one empty value: NetLicensing reads it as "remove all".
+            Value::Array(items) if items.is_empty() => form.push((key.clone(), String::new())),
             Value::Array(items) => {
                 for item in items {
                     form.push((key.clone(), scalar(item)));

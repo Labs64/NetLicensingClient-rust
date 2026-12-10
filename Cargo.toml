@@ -1,6 +1,6 @@
 [package]
 name = "netlicensing"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Rust client for the Labs64 NetLicensing RESTful API"
@@ -8,15 +8,37 @@ homepage = "https://netlicensing.io"
 license = "Apache-2.0"
 repository = "https://github.com/Labs64/NetLicensingClient-rust"
 documentation = "https://docs.rs/netlicensing"
-keywords = ["netlicensing", "licensing", "api-client"]
+readme = "README.md"
+keywords = ["netlicensing", "licensing", "license-validation", "api-client"]
 categories = ["api-bindings"]
+include = ["/src", "/examples", "/LICENSE", "/README.md"]
+
+[features]
+default = ["signature"]
+# Signed and offline validation: XML-DSig check of validation responses.
+signature = ["dep:aws-lc-rs", "dep:base64", "dep:roxmltree"]
 
 [dependencies]
 percent-encoding = "2"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "query", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# rustls already builds aws-lc-rs; the signature check uses the same build.
+aws-lc-rs = { version = "1.19", optional = true }
+base64 = { version = "0.22", optional = true }
+roxmltree = { version = "0.21", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 httpmock = "0.9"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[example]]
+name = "demo"
+required-features = ["signature"]

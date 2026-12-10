@@ -3,16 +3,14 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
-
 use crate::client::Inner;
+use crate::entity::{CascadeDelete, Create, Delete, Entity, Update};
 use crate::envelope;
 use crate::error::{Error, Result};
 use crate::filter::{Filter, ListOptions};
 use crate::form::{self, Form};
 use crate::models::Page;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 /// Everything outside the unreserved characters is percent-encoded.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -21,14 +19,12 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// A NetLicensing resource endpoint (`product`, `licensee`, ...) with typed CRUD operations.
+/// The operations of one entity endpoint (`client.products`, `client.licensees`, ...).
 ///
-/// Instances are available on the client (`client.products`, `client.licensees`, ...) and are
-/// cheap clones of it.
+/// Which operations exist depends on the entity; see [`crate::entity`]. A `Resource` shares the
+/// client's connection and is cheap to clone.
 pub struct Resource<T> {
     pub(crate) client: Arc<Inner>,
-    pub(crate) endpoint: &'static str,
-    pub(crate) item_type: &'static str,
     _model: PhantomData<fn() -> T>,
 }
 
@@ -36,69 +32,51 @@ impl<T> Clone for Resource<T> {
     fn clone(&self) -> Self {
         Self {
             client: Arc::clone(&self.client),
-            endpoint: self.endpoint,
-            item_type: self.item_type,
             _model: PhantomData,
         }
     }
 }
 
-impl<T> Resource<T> {
-    pub(crate) fn new(client: Arc<Inner>, endpoint: &'static str, item_type: &'static str) -> Self {
+impl<T> std::fmt::Debug for Resource<T>
+where
+    T: Entity,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resource")
+            .field("endpoint", &T::ENDPOINT)
+            .finish()
+    }
+}
+
+impl<T: Entity> Resource<T> {
+    pub(crate) fn new(client: Arc<Inner>) -> Self {
         Self {
             client,
-            endpoint,
-            item_type,
             _model: PhantomData,
         }
-    }
-
-    pub fn endpoint(&self) -> &'static str {
-        self.endpoint
-    }
-
-    pub fn item_type(&self) -> &'static str {
-        self.item_type
-    }
-
-    pub fn delete(&self, number: &str) -> Result<()> {
-        self.delete_with(number, false)
-    }
-
-    /// Delete together with all child entities (where NetLicensing supports it).
-    pub fn delete_cascade(&self, number: &str) -> Result<()> {
-        self.delete_with(number, true)
-    }
-
-    fn delete_with(&self, number: &str, force_cascade: bool) -> Result<()> {
-        let path = self.item_path(number)?;
-        let query = if force_cascade {
-            vec![("forceCascade".to_string(), "true".to_string())]
-        } else {
-            Vec::new()
-        };
-        self.client
-            .send("DELETE", &path, &query, None, None, true)?;
-        Ok(())
     }
 
     pub(crate) fn item_path(&self, number: &str) -> Result<String> {
-        Ok(format!("{}/{}", self.endpoint, quote_segment(number)?))
+        Ok(format!("{}/{}", T::ENDPOINT, quote_segment(number)?))
     }
-}
 
-impl<T: DeserializeOwned> Resource<T> {
+    /// Get one entity by its number.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] (HTTP 400, `NotFoundException`) when it does not exist.
     pub fn get(&self, number: &str) -> Result<T> {
         let path = self.item_path(number)?;
         let body = self.client.send("GET", &path, &[], None, None, true)?;
-        envelope::parse(&body)?.model(self.item_type)
+        envelope::parse(&body)?.model(T::ITEM_TYPE)
     }
 
-    /// One page of resources (the first page when the filter has no `page` key).
+    /// One page of entities; without a `page` key in the filter, the first page.
     pub fn list(&self, filter: Option<&Filter>) -> Result<Page<T>> {
         self.list_with(filter, &ListOptions::default())
     }
 
+    /// One page of entities, with paging and sorting.
     pub fn list_with(&self, filter: Option<&Filter>, options: &ListOptions) -> Result<Page<T>> {
         let filter = options.merge_into(filter)?;
         let query = match &filter {
@@ -107,11 +85,11 @@ impl<T: DeserializeOwned> Resource<T> {
         };
         let body = self
             .client
-            .send("GET", self.endpoint, &query, None, None, true)?;
-        envelope::parse(&body)?.page(self.item_type)
+            .send("GET", T::ENDPOINT, &query, None, None, true)?;
+        envelope::parse(&body)?.page(T::ITEM_TYPE)
     }
 
-    /// Walk every page (100 items per page) and return all items.
+    /// Every entity on every page, 100 per request.
     pub fn list_all(&self, filter: Option<&Filter>) -> Result<Vec<T>> {
         let mut all = Vec::new();
         let mut page = 0u32;
@@ -138,30 +116,60 @@ impl<T: DeserializeOwned> Resource<T> {
     }
 }
 
-impl<T: DeserializeOwned + Serialize> Resource<T> {
+impl<T: Create> Resource<T> {
+    /// Create an entity from the fields that are set, and return it as stored.
     pub fn create(&self, entity: &T) -> Result<T> {
         self.create_form(&form::serialize(entity)?)
     }
 
+    /// Create an entity from raw form fields.
+    pub fn create_form(&self, form: &Form) -> Result<T> {
+        let body = self
+            .client
+            .send("POST", T::ENDPOINT, &[], Some(form), None, true)?;
+        envelope::parse(&body)?.model(T::ITEM_TYPE)
+    }
+}
+
+impl<T: Update> Resource<T> {
+    /// Update an entity: only the fields that are set are sent, the others keep their value.
     pub fn update(&self, number: &str, entity: &T) -> Result<T> {
         self.update_form(number, &form::serialize(entity)?)
     }
 
-    /// Create from raw form fields, for custom (vendor-defined) properties.
-    pub fn create_form(&self, form: &Form) -> Result<T> {
-        let body = self
-            .client
-            .send("POST", self.endpoint, &[], Some(form), None, true)?;
-        envelope::parse(&body)?.model(self.item_type)
-    }
-
-    /// Update from raw form fields; only the fields present are changed.
+    /// Update an entity from raw form fields.
     pub fn update_form(&self, number: &str, form: &Form) -> Result<T> {
         let path = self.item_path(number)?;
         let body = self
             .client
             .send("POST", &path, &[], Some(form), None, true)?;
-        envelope::parse(&body)?.model(self.item_type)
+        envelope::parse(&body)?.model(T::ITEM_TYPE)
+    }
+}
+
+impl<T: Delete> Resource<T> {
+    /// Delete an entity. It fails while other entities refer to it; see `delete_cascade`.
+    pub fn delete(&self, number: &str) -> Result<()> {
+        self.delete_with(number, false)
+    }
+
+    fn delete_with(&self, number: &str, force_cascade: bool) -> Result<()> {
+        let path = self.item_path(number)?;
+        let query = if force_cascade {
+            vec![("forceCascade".to_string(), "true".to_string())]
+        } else {
+            Vec::new()
+        };
+        self.client
+            .send("DELETE", &path, &query, None, None, true)?;
+        Ok(())
+    }
+}
+
+impl<T: CascadeDelete> Resource<T> {
+    /// Delete an entity together with everything below it (`forceCascade=true`).
+    pub fn delete_cascade(&self, number: &str) -> Result<()> {
+        self.delete_with(number, true)
     }
 }
 
