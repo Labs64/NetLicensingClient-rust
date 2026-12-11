@@ -72,11 +72,21 @@ impl<T: Entity> Resource<T> {
     }
 
     /// One page of entities; without a `page` key in the filter, the first page.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resource::list_with`].
     pub fn list(&self, filter: Option<&Filter>) -> Result<Page<T>> {
         self.list_with(filter, &ListOptions::default())
     }
 
     /// One page of entities, with paging and sorting.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for a `sort_direction` other than `ASC` or `DESC`.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn list_with(&self, filter: Option<&Filter>, options: &ListOptions) -> Result<Page<T>> {
         let filter = options.merge_into(filter)?;
         let query = match &filter {
@@ -90,6 +100,10 @@ impl<T: Entity> Resource<T> {
     }
 
     /// Every entity on every page, 100 per request.
+    ///
+    /// # Errors
+    ///
+    /// As [`Resource::list_with`]; also [`Error::InvalidResponse`] when the paging does not end.
     pub fn list_all(&self, filter: Option<&Filter>) -> Result<Vec<T>> {
         let mut all = Vec::new();
         let mut page = 0u32;
@@ -118,11 +132,22 @@ impl<T: Entity> Resource<T> {
 
 impl<T: Create> Resource<T> {
     /// Create an entity from the fields that are set, and return it as stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Resource::create_form`]; also [`Error::Validation`] when the entity cannot be encoded
+    /// as a form.
     pub fn create(&self, entity: &T) -> Result<T> {
         self.create_form(&form::serialize(entity)?)
     }
 
     /// Create an entity from raw form fields.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] when the API refuses the fields.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn create_form(&self, form: &Form) -> Result<T> {
         let body = self
             .client
@@ -133,11 +158,22 @@ impl<T: Create> Resource<T> {
 
 impl<T: Update> Resource<T> {
     /// Update an entity: only the fields that are set are sent, the others keep their value.
+    ///
+    /// # Errors
+    ///
+    /// As [`Resource::update_form`]; also [`Error::Validation`] when the entity cannot be encoded
+    /// as a form.
     pub fn update(&self, number: &str, entity: &T) -> Result<T> {
         self.update_form(number, &form::serialize(entity)?)
     }
 
     /// Update an entity from raw form fields.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number, [`Error::NotFound`] when the entity does not exist.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn update_form(&self, number: &str, form: &Form) -> Result<T> {
         let path = self.item_path(number)?;
         let body = self
@@ -149,6 +185,13 @@ impl<T: Update> Resource<T> {
 
 impl<T: Delete> Resource<T> {
     /// Delete an entity. It fails while other entities refer to it; see `delete_cascade`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number, [`Error::NotFound`] when the entity does not exist,
+    /// [`Error::Api`] while other entities refer to it.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn delete(&self, number: &str) -> Result<()> {
         self.delete_with(number, false)
     }
@@ -168,6 +211,12 @@ impl<T: Delete> Resource<T> {
 
 impl<T: CascadeDelete> Resource<T> {
     /// Delete an entity together with everything below it (`forceCascade=true`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number, [`Error::NotFound`] when the entity does not exist.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn delete_cascade(&self, number: &str) -> Result<()> {
         self.delete_with(number, true)
     }

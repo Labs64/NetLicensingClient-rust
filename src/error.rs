@@ -30,7 +30,9 @@ pub struct ApiError {
     pub status_code: u16,
     /// Id of the first `ERROR` info, for example `NotFoundException`.
     pub error_id: Option<String>,
-    /// The `ERROR` texts of the response, or the HTTP reason when there are none.
+    /// The `ERROR` texts of the response; without any, its other message texts; without those,
+    /// the HTTP reason. When the response is not from NetLicensing, the HTTP reason and a note
+    /// that says so.
     pub message: String,
     /// All messages of the response.
     pub infos: Vec<Info>,

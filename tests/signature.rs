@@ -258,3 +258,13 @@ fn public_key_needs_an_api_key() {
     .unwrap_err();
     assert!(matches!(error, Error::Validation(_)));
 }
+
+#[test]
+fn deeply_nested_input_is_refused_without_overflowing_the_stack() {
+    let nested = format!("{}{}", "<a>".repeat(30_000), "</a>".repeat(30_000));
+    let xml = format!(
+        r#"<r><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>{nested}</SignedInfo><SignatureValue>AA==</SignatureValue></Signature></r>"#
+    );
+    let message = signature_error(validate_offline(&xml, KEY_2020));
+    assert!(message.contains("nested deeper"), "{message}");
+}

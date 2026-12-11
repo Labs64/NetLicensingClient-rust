@@ -41,33 +41,6 @@ fn main() -> netlicensing::Result<()> {
 
 Replace `YOUR_API_KEY` with an [API key](https://netlicensing.io/wiki/security) (use the role `ROLE_APIKEY_LICENSEE` in software you ship), `P001` with your product number and `M001` with your product module number. `customer-42` is your own ID for the customer.
 
-## Signed and offline validation
-
-Give the API key a private key, and the client a matching public key: every validation response is then signed by NetLicensing and checked by the client. Keep `result.signed_xml` to validate offline later.
-
-```rust,no_run
-use netlicensing::{Config, NetLicensingClient, ValidationParameters};
-
-fn main() -> netlicensing::Result<()> {
-    let public_key = std::fs::read_to_string("public.pem").expect("public key");
-    let client = NetLicensingClient::with_config(Config {
-        api_key: Some("YOUR_API_KEY".into()),
-        public_key: Some(public_key.clone()),
-        ..Config::default()
-    })?;
-    let parameters = ValidationParameters {
-        for_offline_use: Some(true),
-        ..ValidationParameters::new().product_number("P001")
-    };
-    let stored = client.validate("customer-42", &parameters)?.signed_xml.unwrap_or_default();
-
-    // later, without a connection; check result.ttl before trusting it
-    let result = netlicensing::validate_offline(&stored, &public_key)?;
-    println!("licensed: {}", result.is_valid());
-    Ok(())
-}
-```
-
 ## Documentation
 
 | Read | For |

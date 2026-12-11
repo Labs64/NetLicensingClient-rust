@@ -36,6 +36,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # tests and the 90% line coverage gate
       - run: cargo llvm-cov --fail-under-lines 90
+      # cargo llvm-cov skips the doctests, which include the README examples
+      - run: cargo test --doc
       - run: cargo test --no-default-features
 
   msrv:

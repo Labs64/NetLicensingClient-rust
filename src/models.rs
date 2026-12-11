@@ -125,7 +125,7 @@ pub struct Product {
     pub number: Option<String>,
     /// Inactive products cannot be licensed.
     pub active: Option<bool>,
-    /// Name shown to end customers.
+    /// Name shown to end customers. Required on create.
     pub name: Option<String>,
     /// Product version.
     pub version: Option<String>,
@@ -199,7 +199,7 @@ pub struct ProductModule {
     pub number: Option<String>,
     /// Inactive modules are not validated.
     pub active: Option<bool>,
-    /// Name shown to end customers.
+    /// Name shown to end customers. Required on create.
     pub name: Option<String>,
     /// Licensing model; see [`crate::constants::licensing_model`]. Required on create.
     pub licensing_model: Option<String>,
@@ -372,7 +372,8 @@ pub struct License {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Token {
-    /// The token itself; for an API key this is the key.
+    /// The token itself; for an API key this is the key. It is masked in `Debug` output, as are
+    /// the links that contain it.
     pub number: Option<String>,
     /// Inactive tokens are refused.
     pub active: Option<bool>,
@@ -427,7 +428,7 @@ pub struct Token {
 impl std::fmt::Debug for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Token")
-            .field("number", &self.number)
+            .field("number", &self.number.as_ref().map(|_| "***"))
             .field("active", &self.active)
             .field("expiration_time", &self.expiration_time)
             .field("token_type", &self.token_type)
@@ -443,8 +444,11 @@ impl std::fmt::Debug for Token {
             .field("bundle_price", &self.bundle_price)
             .field("predefined_shopping_item", &self.predefined_shopping_item)
             .field("action", &self.action)
-            .field("shop_url", &self.shop_url)
-            .field("customer_portal_url", &self.customer_portal_url)
+            .field("shop_url", &self.shop_url.as_ref().map(|_| "***"))
+            .field(
+                "customer_portal_url",
+                &self.customer_portal_url.as_ref().map(|_| "***"),
+            )
             .field("vendor_number", &self.vendor_number)
             .field("extra", &self.extra)
             .finish()
@@ -570,7 +574,7 @@ pub struct Notification {
     pub events: Option<Vec<String>>,
     /// Custom payload sent with the webhook.
     pub payload: Option<String>,
-    /// Webhook URL.
+    /// Webhook URL. Required on create.
     pub endpoint: Option<String>,
     /// Custom properties.
     #[serde(flatten)]
@@ -1261,11 +1265,15 @@ mod tests {
     #[test]
     fn token_debug_masks_the_private_key() {
         let token = Token {
+            number: Some("the-api-key".into()),
             private_key: Some("top-secret".into()),
+            shop_url: Some("https://shop.test/?shoptoken=the-api-key".into()),
+            customer_portal_url: Some("https://portal.test/?token=the-api-key".into()),
             ..Token::default()
         };
         let debug = format!("{token:?}");
         assert!(!debug.contains("top-secret"));
+        assert!(!debug.contains("the-api-key"), "{debug}");
         assert!(debug.contains("***"));
     }
 

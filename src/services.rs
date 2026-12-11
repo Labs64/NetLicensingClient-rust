@@ -7,6 +7,8 @@ use serde_json::Value;
 
 use crate::client::Inner;
 use crate::envelope::{self, Envelope};
+#[allow(unused_imports)] // named by the docs
+use crate::error::Error;
 use crate::error::Result;
 use crate::filter::Filter;
 use crate::models::*;
@@ -52,6 +54,12 @@ impl Resource<Licensee> {
     }
 
     /// Move the licenses of a licensee marked for transfer to this licensee.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn transfer(&self, number: &str, source_licensee_number: &str) -> Result<()> {
         let path = format!("{}/transfer", self.item_path(number)?);
         let form = vec![(
@@ -74,21 +82,43 @@ fn verified_validation(xml: String, key: &PublicKey) -> Result<ValidationResult>
 
 /// Validate offline: check the signature of a stored validation response and read it.
 ///
-/// `xml` is [`ValidationResult::signed_xml`] of an earlier online validation, ideally made with
-/// `for_offline_use`. `public_key` is the PEM public key of the API key that signed it. Check
-/// [`ValidationResult::ttl`] of the result yourself: after it, validate online again.
+/// `xml` is [`ValidationResult::signed_xml`] of an earlier online validation made with
+/// `for_offline_use`. `public_key` is the PEM public key of the API key that signed it.
+///
+/// A valid signature does not say that the file is still current, or that it belongs to this
+/// customer. Check both yourself: after [`ValidationResult::ttl`] validate online again, and
+/// compare the number in [`ValidationResult::licensee`] with the customer you expect, or a file
+/// copied from another customer passes. The licensee is in the response only with
+/// `for_offline_use`.
 ///
 /// # Errors
 ///
 /// [`Error::Validation`](crate::Error::Validation) for a bad key, [`Error::Signature`](crate::Error::Signature) when the file is not signed, was
-/// changed, or was signed with another key.
+/// changed, or was signed with another key, and
+/// [`Error::InvalidResponse`](crate::Error::InvalidResponse) when the signed document is not a
+/// NetLicensing response.
 ///
 /// ```no_run
+/// use netlicensing::{Config, NetLicensingClient, ValidationParameters};
+///
 /// # fn main() -> netlicensing::Result<()> {
-/// let xml = std::fs::read_to_string("validation.xml").expect("stored validation");
 /// let public_key = std::fs::read_to_string("public.pem").expect("public key");
-/// let result = netlicensing::validate_offline(&xml, &public_key)?;
-/// println!("valid: {}, until {:?}", result.is_valid(), result.ttl);
+/// let client = NetLicensingClient::with_config(Config {
+///     api_key: Some("YOUR_API_KEY".into()),
+///     public_key: Some(public_key.clone()),
+///     ..Config::default()
+/// })?;
+/// let parameters = ValidationParameters {
+///     for_offline_use: Some(true),
+///     ..ValidationParameters::new().product_number("P001")
+/// };
+/// let stored = client.validate("customer-42", &parameters)?.signed_xml.unwrap_or_default();
+///
+/// // later, without a connection
+/// let result = netlicensing::validate_offline(&stored, &public_key)?;
+/// let licensee = result.licensee.as_ref().and_then(|l| l.number.as_deref());
+/// let ours = licensee == Some("customer-42");
+/// println!("licensed: {}, until {:?}", ours && result.is_valid(), result.ttl);
 /// # Ok(())
 /// # }
 /// ```
@@ -99,6 +129,10 @@ pub fn validate_offline(xml: &str, public_key: &str) -> Result<ValidationResult>
 
 impl Resource<Token> {
     /// Create a `SHOP` token for a licensee; give the customer its [`Token::shop_url`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Resource::create`].
     pub fn create_shop_token(&self, licensee_number: &str) -> Result<Token> {
         self.create(&Token {
             token_type: Some("SHOP".to_string()),
@@ -110,6 +144,12 @@ impl Resource<Token> {
 
 impl Resource<Bundle> {
     /// Create the licenses of a bundle for a licensee and return them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn obtain(
         &self,
         number: &str,
@@ -134,6 +174,12 @@ impl Resource<Bundle> {
 impl Resource<Transaction> {
     /// E-mail the order confirmation of a transaction to the licensee. It sends a real e-mail
     /// and is never retried.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty number.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn send_order_confirmation(&self, number: &str) -> Result<()> {
         let path = format!("{}/sendorderconfirmation", self.item_path(number)?);
         self.client.send("GET", &path, &[], None, None, false)?;
@@ -179,6 +225,11 @@ impl Utility {
     }
 
     /// All countries with their VAT rates.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn list_countries(&self) -> Result<Vec<Country>> {
         let body = self
             .client
@@ -187,11 +238,21 @@ impl Utility {
     }
 
     /// Names of the license types; see [`crate::constants::license_type`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn list_license_types(&self) -> Result<Vec<String>> {
         self.reference_values("utility/licenseTypes", "LicenseType", &["name"])
     }
 
     /// Names of the licensing models; see [`crate::constants::licensing_model`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn list_licensing_models(&self) -> Result<Vec<String>> {
         self.reference_values(
             "utility/licensingModels",
@@ -201,6 +262,11 @@ impl Utility {
     }
 
     /// Currency codes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn list_currencies(&self) -> Result<Vec<String>> {
         self.reference_values("utility/currencies", "Currency", &["name"])
     }
@@ -224,6 +290,11 @@ impl LicensingModels {
     }
 
     /// The HTML pricing table of a `PricingTable` product module.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails.
     pub fn render_pricing_table(&self, product_module_number: &str) -> Result<String> {
         let query = vec![(
             "productModuleNumber".to_string(),
@@ -253,6 +324,12 @@ impl Reporting {
 
     /// A chart report; see [`crate::constants::report`] for the names. Filter keys include the
     /// period (`start`, `end`) and `unit`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for an empty report name.
+    /// [`Error::Auth`], [`Error::RateLimited`], [`Error::Api`], [`Error::Network`] or [`Error::Timeout`]
+    /// when the request fails, [`Error::InvalidResponse`] when the answer cannot be read.
     pub fn get(&self, report_name: &str, filter: Option<&Filter>) -> Result<Chart> {
         let path = format!("reporting/{}", quote_segment(report_name)?);
         let query = filter_query(filter);

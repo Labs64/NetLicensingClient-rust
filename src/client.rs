@@ -80,6 +80,10 @@ impl std::fmt::Debug for NetLicensingClient {
 
 impl NetLicensingClient {
     /// Client that authenticates with an API key; all other settings at their defaults.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] when the key is empty.
     pub fn new(api_key: impl Into<String>) -> Result<Self> {
         Self::with_config(Config {
             api_key: Some(api_key.into()),
@@ -88,6 +92,11 @@ impl NetLicensingClient {
     }
 
     /// Client configured from `NETLICENSING_*` environment variables.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] when the variables give an invalid configuration; see
+    /// [`Config::from_env`].
     pub fn from_env() -> Result<Self> {
         Self::with_config(Config::from_env()?)
     }
@@ -148,6 +157,10 @@ impl NetLicensingClient {
     }
 
     /// Shortcut for `client.licensees.validate(...)`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resource::validate`].
     pub fn validate(
         &self,
         licensee_number: &str,
@@ -253,9 +266,17 @@ impl Inner {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let body = response
-            .text()
-            .map_err(|error| Error::Network(format!("cannot read response body: {error}")))?;
+        let body = response.text().map_err(|error| {
+            let target = format!("{method} {}", redact_path(path));
+            if error.is_timeout() {
+                Error::Timeout(target)
+            } else {
+                Error::Network(format!(
+                    "{target}: cannot read response body: {}",
+                    error.without_url()
+                ))
+            }
+        })?;
 
         let envelope = if content_type.contains("html") || body.trim().is_empty() {
             None

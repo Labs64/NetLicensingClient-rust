@@ -31,6 +31,9 @@ const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
 
 /// Largest number of XML nodes read from a response; a validation response has a few hundred.
 const MAX_NODES: u32 = 100_000;
+/// Deepest element nesting that is canonicalized, which recurses once per level; a validation
+/// response has fewer than ten.
+const MAX_DEPTH: usize = 64;
 
 /// The public key of an API key whose `privateKey` signs validation responses.
 ///
@@ -318,6 +321,7 @@ fn base64_text(node: Node<'_, '_>) -> Result<Vec<u8>> {
 /// Inclusive Canonical XML 1.0 (<https://www.w3.org/TR/2001/REC-xml-c14n-20010315>) of a whole
 /// document or of one element and its descendants.
 struct Canonicalizer {
+    depth: usize,
     out: String,
     with_comments: bool,
     exclude: Option<NodeId>,
@@ -330,6 +334,7 @@ impl Canonicalizer {
     fn new(with_comments: bool, exclude: Option<NodeId>) -> Self {
         Self {
             out: String::new(),
+            depth: 0,
             with_comments,
             exclude,
         }
@@ -367,6 +372,11 @@ impl Canonicalizer {
     }
 
     fn element(&mut self, node: Node<'_, '_>, rendered: &Bindings<'_>) -> Result<()> {
+        if self.depth == MAX_DEPTH {
+            return Err(fail(format!(
+                "elements nested deeper than {MAX_DEPTH} levels"
+            )));
+        }
         let in_scope: Bindings<'_> = node
             .namespaces()
             .filter(|namespace| namespace.name() != Some("xml"))
@@ -449,7 +459,11 @@ impl Canonicalizer {
         for child in node.children() {
             match child.node_type() {
                 NodeType::Element if Some(child.id()) == self.exclude => {}
-                NodeType::Element => self.element(child, &in_scope)?,
+                NodeType::Element => {
+                    self.depth += 1;
+                    self.element(child, &in_scope)?;
+                    self.depth -= 1;
+                }
                 NodeType::Text => escape_text(&mut self.out, child.text().unwrap_or_default()),
                 NodeType::Comment if !self.with_comments => {}
                 NodeType::Comment | NodeType::PI => self.leaf(child),
