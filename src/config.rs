@@ -4,6 +4,8 @@ use std::env;
 use std::fmt;
 use std::time::Duration;
 
+use reqwest::header::{HeaderName, HeaderValue};
+
 use crate::error::{Error, Result};
 
 /// The NetLicensing API.
@@ -90,7 +92,13 @@ impl fmt::Debug for Config {
 impl Config {
     /// Base URL from `NETLICENSING_BASE_URL`, credentials from `NETLICENSING_API_KEY` or
     /// `NETLICENSING_USERNAME` + `NETLICENSING_PASSWORD`, and the same tuning variables as the
-    /// other NetLicensing clients. Invalid values fall back to the defaults.
+    /// other NetLicensing clients. Invalid numbers, and a timeout of zero, fall back to the
+    /// defaults.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] when the result does not pass [`Config::validate`]: a base URL
+    /// without `http://` or `https://`, or a username without a password or the reverse.
     pub fn from_env() -> Result<Self> {
         let config = Self {
             base_url: env_string("NETLICENSING_BASE_URL")
@@ -98,8 +106,8 @@ impl Config {
             api_key: env_string("NETLICENSING_API_KEY"),
             username: env_string("NETLICENSING_USERNAME"),
             password: env_string("NETLICENSING_PASSWORD"),
-            timeout: env_duration("NETLICENSING_TIMEOUT", DEFAULT_TIMEOUT),
-            connect_timeout: env_duration("NETLICENSING_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT),
+            timeout: env_timeout("NETLICENSING_TIMEOUT", DEFAULT_TIMEOUT),
+            connect_timeout: env_timeout("NETLICENSING_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT),
             retries: env_string("NETLICENSING_RETRIES")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(DEFAULT_RETRIES),
@@ -112,6 +120,12 @@ impl Config {
     }
 
     /// Check the configuration before an HTTP client is built.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Validation`] for a base URL without `http://` or `https://`, an empty API key, a
+    /// public key without an API key, a username without a password or the reverse, an invalid
+    /// extra header, or a timeout of zero.
     pub fn validate(&self) -> Result<()> {
         if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
             return Err(Error::Validation(
@@ -136,6 +150,15 @@ impl Config {
             return Err(Error::Validation(
                 "username and password must be set together".into(),
             ));
+        }
+        for (name, value) in &self.headers {
+            if HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return Err(Error::Validation(format!("invalid header name {name:?}")));
+            }
+            // the value may be a secret, so the message leaves it out
+            if HeaderValue::from_str(value).is_err() {
+                return Err(Error::Validation(format!("invalid value of header {name}")));
+            }
         }
         if self.timeout.is_zero() || self.connect_timeout.is_zero() {
             return Err(Error::Validation(
@@ -162,8 +185,14 @@ fn env_string(name: &str) -> Option<String> {
 fn env_duration(name: &str, default: Duration) -> Duration {
     env_string(name)
         .and_then(|value| value.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .map(Duration::from_secs_f64)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .unwrap_or(default)
+}
+
+/// Like [`env_duration`], but zero is invalid too.
+fn env_timeout(name: &str, default: Duration) -> Duration {
+    Some(env_duration(name, default))
+        .filter(|duration| !duration.is_zero())
         .unwrap_or(default)
 }
 
@@ -223,6 +252,22 @@ mod tests {
         assert_eq!(config.retry_backoff, Duration::ZERO);
         assert_eq!(config.max_retry_after, DEFAULT_MAX_RETRY_AFTER);
         assert!(config.username.is_none());
+
+        // too large for a Duration, and zero where a timeout needs more
+        let variables = [
+            ("NETLICENSING_TIMEOUT", "1e20"),
+            ("NETLICENSING_CONNECT_TIMEOUT", "0"),
+        ];
+        for (name, value) in variables {
+            env::set_var(name, value);
+        }
+        let config = Config::from_env();
+        for (name, _) in variables {
+            env::remove_var(name);
+        }
+        let config = config.unwrap();
+        assert_eq!(config.timeout, DEFAULT_TIMEOUT);
+        assert_eq!(config.connect_timeout, DEFAULT_CONNECT_TIMEOUT);
     }
 
     #[test]

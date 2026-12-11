@@ -432,3 +432,45 @@ fn token_list_parsing_keeps_shop_url_read_only() {
     let token: Token = client(&server).tokens.get("T-1").unwrap();
     assert_eq!(token.shop_url, None);
 }
+
+#[test]
+fn a_cut_response_body_does_not_leak_the_token_number() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0u8; 4096]);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            .unwrap();
+    });
+    let client = NetLicensingClient::with_config(Config {
+        base_url: format!("http://{address}"),
+        api_key: Some("key".into()),
+        retries: 0,
+        ..Config::default()
+    })
+    .unwrap();
+
+    let message = client.tokens.get("SECRET-TOKEN").unwrap_err().to_string();
+    server.join().unwrap();
+
+    assert!(!message.contains("SECRET-TOKEN"), "{message}");
+    assert!(message.contains("GET token/***"), "{message}");
+}
+
+#[test]
+fn invalid_extra_headers_are_refused_when_the_client_is_built() {
+    for (name, value) in [("X Trace", "1"), ("X-Trace", "a\nb")] {
+        let result = NetLicensingClient::with_config(Config {
+            api_key: Some("key".into()),
+            headers: vec![(name.into(), value.into())],
+            ..Config::default()
+        });
+        assert!(
+            matches!(result, Err(Error::Validation(_))),
+            "{name}: {value:?}"
+        );
+    }
+}

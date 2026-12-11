@@ -22,6 +22,7 @@ Run from the repository root, as CI does (`.github/workflows/netlicensing-rust-c
     cargo test                                   # unit, integration, doc and README tests
     cargo test --no-default-features
     cargo llvm-cov --fail-under-lines 90         # coverage gate (CI installs cargo-llvm-cov)
+    cargo test --doc                             # llvm-cov skips the doctests
 
 - `missing_docs` is on: every public item needs a doc comment, test crates a `//!` line.
 - The README examples compile as doctests (`ReadmeDoctests` in `src/lib.rs`).
