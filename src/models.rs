@@ -79,15 +79,40 @@ impl Serialize for Extra {
     where
         S: Serializer,
     {
+        self.serialize_without(&[], serializer)
+    }
+}
+
+impl Extra {
+    fn serialize_without<S: Serializer>(
+        &self,
+        skipped: &[&str],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
         for (key, value) in &self.0 {
-            if !value.is_array() && !value.is_object() {
+            if !value.is_array() && !value.is_object() && !skipped.contains(&key.as_str()) {
                 map.serialize_entry(key, value)?;
             }
         }
         map.end()
     }
+}
+
+// properties NetLicensing sets that have no field of their own
+fn serialize_license_extra<S: Serializer>(
+    extra: &Extra,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    extra.serialize_without(&["inUse"], serializer)
+}
+
+fn serialize_token_extra<S: Serializer>(
+    extra: &Extra,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    extra.serialize_without(&["oAuth"], serializer)
 }
 
 impl Extra {
@@ -364,7 +389,7 @@ pub struct License {
     /// `Rental`, `Subscription`: a grace period license.
     pub grace_period: Option<bool>,
     /// Custom properties.
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_license_extra")]
     pub extra: Extra,
 }
 
@@ -421,7 +446,7 @@ pub struct Token {
     #[serde(skip_serializing)]
     pub vendor_number: Option<String>,
     /// Custom properties.
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_token_extra")]
     pub extra: Extra,
 }
 

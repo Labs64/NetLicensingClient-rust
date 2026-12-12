@@ -10,7 +10,7 @@
 //! everything below it) and the tokens at the end, also after a failure. The API key's key pair
 //! is generated for the run; no private key is stored anywhere.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
 use aws_lc_rs::rsa::KeySize;
@@ -18,14 +18,14 @@ use aws_lc_rs::signature::{KeyPair, RsaKeyPair};
 use base64::Engine;
 use netlicensing::constants::{api_key_role, license_type, licensing_model, token_type};
 use netlicensing::{
-    validate_offline, Config, LicenseTemplate, Licensee, NetLicensingClient, Product,
+    validate_offline, Config, Error, LicenseTemplate, Licensee, NetLicensingClient, Product,
     ProductModule, Token, ValidationParameters,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vendor = NetLicensingClient::with_config(Config {
-        username: Some("demo".into()),
-        password: Some("demo".into()),
+        username: setting("NETLICENSING_USERNAME", "demo"),
+        password: setting("NETLICENSING_PASSWORD", "demo"),
         ..Config::default()
     })?;
     let suffix = format!(
@@ -39,13 +39,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Cleanup");
     for token in &tokens {
-        report("  delete token", vendor.tokens.delete(token));
+        report(
+            "  delete token",
+            retry_throttled(|| vendor.tokens.delete(token)),
+        );
     }
     report(
         &format!("  delete product {product_number} with everything below it"),
-        vendor.products.delete_cascade(&product_number),
+        retry_throttled(|| vendor.products.delete_cascade(&product_number)),
     );
     result
+}
+
+// The gateway in front of NetLicensing answers an HTML 403 when the shared demo account writes too often.
+// Such a request never reached NetLicensing, so it is safe to repeat. A 403 from NetLicensing itself
+// (a permission error) is not retried. The waits outlast the ten minutes the throttling lasts.
+fn retry_throttled<T>(
+    mut call: impl FnMut() -> netlicensing::Result<T>,
+) -> netlicensing::Result<T> {
+    for seconds in [30, 60, 120, 240, 240] {
+        match call() {
+            Err(error @ Error::Auth(_))
+                if error.status_code() == Some(403) && error.infos().is_empty() =>
+            {
+                println!("  throttled by the gateway, retrying in {seconds} s");
+                std::thread::sleep(Duration::from_secs(seconds));
+            }
+            result => return result,
+        }
+    }
+    call()
+}
+
+// your own vendor account from the environment, or the public demo account
+fn setting(name: &str, fallback: &str) -> Option<String> {
+    Some(std::env::var(name).unwrap_or_else(|_| fallback.into()))
 }
 
 fn run(
@@ -54,13 +82,15 @@ fn run(
     tokens: &mut Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("Setup");
-    let product = vendor.products.create(&Product {
-        number: Some(product_number.into()),
-        name: Some("Rust client demo".into()),
-        version: Some("1.0".into()),
-        active: Some(true),
-        licensee_auto_create: Some(true),
-        ..Product::default()
+    let product = retry_throttled(|| {
+        vendor.products.create(&Product {
+            number: Some(product_number.into()),
+            name: Some("Rust client demo".into()),
+            version: Some("1.0".into()),
+            active: Some(true),
+            licensee_auto_create: Some(true),
+            ..Product::default()
+        })
     })?;
     println!(
         "  product {}",
@@ -68,32 +98,38 @@ fn run(
     );
 
     let module_number = format!("{product_number}-M");
-    vendor.product_modules.create(&ProductModule {
-        number: Some(module_number.clone()),
-        product_number: Some(product_number.into()),
-        name: Some("Main feature".into()),
-        licensing_model: Some(licensing_model::TRY_AND_BUY.into()),
-        active: Some(true),
-        ..ProductModule::default()
+    retry_throttled(|| {
+        vendor.product_modules.create(&ProductModule {
+            number: Some(module_number.clone()),
+            product_number: Some(product_number.into()),
+            name: Some("Main feature".into()),
+            licensing_model: Some(licensing_model::TRY_AND_BUY.into()),
+            active: Some(true),
+            ..ProductModule::default()
+        })
     })?;
-    vendor.license_templates.create(&LicenseTemplate {
-        number: Some(format!("{product_number}-T")),
-        product_module_number: Some(module_number.clone()),
-        name: Some("Full version".into()),
-        license_type: Some(license_type::FEATURE.into()),
-        price: Some("0".into()),
-        currency: Some("EUR".into()),
-        automatic: Some(true),
-        active: Some(true),
-        ..LicenseTemplate::default()
+    retry_throttled(|| {
+        vendor.license_templates.create(&LicenseTemplate {
+            number: Some(format!("{product_number}-T")),
+            product_module_number: Some(module_number.clone()),
+            name: Some("Full version".into()),
+            license_type: Some(license_type::FEATURE.into()),
+            price: Some("0".into()),
+            currency: Some("EUR".into()),
+            automatic: Some(true),
+            active: Some(true),
+            ..LicenseTemplate::default()
+        })
     })?;
     let licensee_number = format!("{product_number}-L");
-    vendor.licensees.create(&Licensee {
-        number: Some(licensee_number.clone()),
-        product_number: Some(product_number.into()),
-        name: Some("Demo customer".into()),
-        active: Some(true),
-        ..Licensee::default()
+    retry_throttled(|| {
+        vendor.licensees.create(&Licensee {
+            number: Some(licensee_number.clone()),
+            product_number: Some(product_number.into()),
+            name: Some("Demo customer".into()),
+            active: Some(true),
+            ..Licensee::default()
+        })
     })?;
     println!("  module {module_number}, licensee {licensee_number}");
 
@@ -110,11 +146,13 @@ fn run(
     let key_pair = RsaKeyPair::generate(KeySize::Rsa2048)?;
     let private_der: Pkcs8V1Der<'_> = key_pair.as_der()?;
     let public_der: PublicKeyX509Der<'_> = key_pair.public_key().as_der()?;
-    let api_key = vendor.tokens.create(&Token {
-        token_type: Some(token_type::API_KEY.into()),
-        api_key_role: Some(api_key_role::LICENSEE.into()),
-        private_key: Some(pem("PRIVATE KEY", private_der.as_ref())),
-        ..Token::default()
+    let api_key = retry_throttled(|| {
+        vendor.tokens.create(&Token {
+            token_type: Some(token_type::API_KEY.into()),
+            api_key_role: Some(api_key_role::LICENSEE.into()),
+            private_key: Some(pem("PRIVATE KEY", private_der.as_ref())),
+            ..Token::default()
+        })
     })?;
     let api_key = api_key.number.ok_or("the API key has no number")?;
     tokens.push(api_key.clone());
@@ -142,7 +180,7 @@ fn run(
     println!("  offline: valid = {}", offline.is_valid());
 
     println!("Shop");
-    let shop = vendor.tokens.create_shop_token(&licensee_number)?;
+    let shop = retry_throttled(|| vendor.tokens.create_shop_token(&licensee_number))?;
     tokens.push(shop.number.clone().unwrap_or_default());
     println!(
         "  checkout link: {}",
@@ -152,8 +190,8 @@ fn run(
     println!("Reference data");
     println!(
         "  {} licensing models, {} countries",
-        vendor.utility.list_licensing_models()?.len(),
-        vendor.utility.list_countries()?.len()
+        retry_throttled(|| vendor.utility.list_licensing_models())?.len(),
+        retry_throttled(|| vendor.utility.list_countries())?.len()
     );
     Ok(())
 }
