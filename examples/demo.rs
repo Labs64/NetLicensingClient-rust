@@ -24,8 +24,9 @@ use netlicensing::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vendor = NetLicensingClient::with_config(Config {
-        username: setting("NETLICENSING_USERNAME", "demo"),
-        password: setting("NETLICENSING_PASSWORD", "demo"),
+        base_url: setting("NETLICENSING_BASE_URL", &Config::default().base_url),
+        username: Some(setting("NETLICENSING_USERNAME", "demo")),
+        password: Some(setting("NETLICENSING_PASSWORD", "demo")),
         ..Config::default()
     })?;
     let suffix = format!(
@@ -51,9 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
-// The gateway in front of NetLicensing answers an HTML 403 when the shared demo account writes too often.
-// Such a request never reached NetLicensing, so it is safe to repeat. A 403 from NetLicensing itself
-// (a permission error) is not retried. The waits outlast the ten minutes the throttling lasts.
+// A 403 without a NetLicensing message is taken to come from the gateway in front of NetLicensing, which
+// throttles frequent writes to the shared demo account. The assumption, not verified, is that the gateway
+// rejects such a request before NetLicensing handles it, so that repeating it duplicates nothing.
+// A permission error carries a message and is not retried. The waits add up to eleven and a half minutes.
 fn retry_throttled<T>(
     mut call: impl FnMut() -> netlicensing::Result<T>,
 ) -> netlicensing::Result<T> {
@@ -72,8 +74,11 @@ fn retry_throttled<T>(
 }
 
 // your own vendor account from the environment, or the public demo account
-fn setting(name: &str, fallback: &str) -> Option<String> {
-    Some(std::env::var(name).unwrap_or_else(|_| fallback.into()))
+fn setting(name: &str, fallback: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.into())
 }
 
 fn run(
@@ -135,7 +140,7 @@ fn run(
 
     println!("Validation");
     let parameters = ValidationParameters::new().product_number(product_number);
-    let result = vendor.validate(&licensee_number, &parameters)?;
+    let result = retry_throttled(|| vendor.validate(&licensee_number, &parameters))?;
     println!("  online: valid = {}", result.is_valid());
     if !result.is_valid() {
         return Err("the licensee should be valid".into());
@@ -159,17 +164,16 @@ fn run(
     let public_key = pem("PUBLIC KEY", public_der.as_ref());
 
     let shipped = NetLicensingClient::with_config(Config {
+        base_url: setting("NETLICENSING_BASE_URL", &Config::default().base_url),
         api_key: Some(api_key),
         public_key: Some(public_key.clone()),
         ..Config::default()
     })?;
-    let signed = shipped.validate(
-        &licensee_number,
-        &ValidationParameters {
-            for_offline_use: Some(true),
-            ..parameters
-        },
-    )?;
+    let offline_use = ValidationParameters {
+        for_offline_use: Some(true),
+        ..parameters
+    };
+    let signed = retry_throttled(|| shipped.validate(&licensee_number, &offline_use))?;
     println!(
         "  signed: valid = {}, signature checked, ttl {}",
         signed.is_valid(),
